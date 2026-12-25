@@ -16,6 +16,7 @@ enum AppSettings {
         static let startFolderPath = "startFolderPath"
         static let fdaNoticeSuppressed = "fdaNoticeSuppressed"
         static let terminalApp = "terminalApp"
+        static let appearanceMode = "appearanceMode"
     }
 
     static let foldersFirstChanged = Notification.Name("myM.foldersFirstChanged")
@@ -27,7 +28,24 @@ enum AppSettings {
             Key.foldersFirst: true,
             Key.startLocation: StartLocation.fixedFolder.rawValue,
             Key.terminalApp: TerminalApp.terminal.rawValue,
+            Key.appearanceMode: AppearanceMode.system.rawValue,
         ])
+    }
+
+    /// 화면 모드. 바꾸면 바로 앱 전체에 적용한다.
+    @MainActor
+    static var appearanceMode: AppearanceMode {
+        get { AppearanceMode(rawValue: UserDefaults.standard.string(forKey: Key.appearanceMode) ?? "") ?? .system }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Key.appearanceMode)
+            applyAppearance()
+        }
+    }
+
+    /// 저장된 화면 모드를 앱 전체(모든 창)에 적용한다.
+    @MainActor
+    static func applyAppearance() {
+        NSApp.appearance = appearanceMode.appearance
     }
 
     static var terminalApp: TerminalApp {
@@ -66,6 +84,31 @@ enum AppSettings {
         set {
             UserDefaults.standard.set(newValue, forKey: Key.foldersFirst)
             NotificationCenter.default.post(name: foldersFirstChanged, object: nil)
+        }
+    }
+}
+
+// MARK: - 화면 모드
+
+enum AppearanceMode: String, CaseIterable {
+    case system   // 시스템 설정 따름
+    case light
+    case dark
+
+    var title: String {
+        switch self {
+        case .system: return "시스템 설정 따름"
+        case .light: return "라이트"
+        case .dark: return "다크"
+        }
+    }
+
+    /// nil이면 시스템 설정(제어 센터·시스템 설정의 모양)을 따른다.
+    var appearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
         }
     }
 }

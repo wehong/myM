@@ -6,7 +6,7 @@ final class SettingsWindowController: NSWindowController {
 
     init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 620),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 700),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -36,6 +36,7 @@ final class SettingsViewController: NSViewController {
     private let permissionLabel = NSTextField(wrappingLabelWithString: "")
     private let fdaWarningCheckbox = NSButton(checkboxWithTitle: "권한이 꺼져 있으면 앱을 시작할 때 경고", target: nil, action: nil)
     private let terminalPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let appearancePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let terminalNote = NSTextField(wrappingLabelWithString: "")
 
     override func loadView() {
@@ -69,6 +70,16 @@ final class SettingsViewController: NSViewController {
         fdaWarningCheckbox.target = self
         fdaWarningCheckbox.action = #selector(fdaWarningChanged(_:))
 
+        // 화면 모드: 시스템 설정 따름 / 라이트 / 다크
+        appearancePopup.addItems(withTitles: AppearanceMode.allCases.map(\.title))
+        appearancePopup.target = self
+        appearancePopup.action = #selector(appearanceChanged(_:))
+        let appearanceLabel = NSTextField(labelWithString: "화면 모드:")
+        let appearanceRow = NSStackView(views: [appearanceLabel, appearancePopup])
+        appearanceRow.orientation = .horizontal
+        appearanceRow.spacing = 8
+        let appearanceNote = note("\"시스템 설정 따름\"을 고르면 macOS의 라이트·다크 설정(자동 포함)을 그대로 따릅니다.")
+
         // FN-63: 터미널에서 열기에 쓸 앱
         terminalPopup.autoenablesItems = false
         terminalPopup.addItems(withTitles: ["터미널", "iTerm"])
@@ -87,6 +98,10 @@ final class SettingsViewController: NSViewController {
             folderRow,
             startLastRadio,
             startNote,
+            spacer(),
+            header("화면"),
+            appearanceRow,
+            appearanceNote,
             spacer(),
             header("목록"),
             showHiddenCheckbox,
@@ -124,6 +139,7 @@ final class SettingsViewController: NSViewController {
             startNote.widthAnchor.constraint(equalToConstant: 400),
             hiddenNote.widthAnchor.constraint(equalToConstant: 400),
             terminalNote.widthAnchor.constraint(equalToConstant: 400),
+            appearanceNote.widthAnchor.constraint(equalToConstant: 400),
             startFolderLabel.widthAnchor.constraint(equalToConstant: 220),
             permissionLabel.widthAnchor.constraint(equalToConstant: 400),
         ])
@@ -188,6 +204,13 @@ final class SettingsViewController: NSViewController {
             : "iTerm이 설치되어 있지 않아 기본 터미널을 씁니다. iTerm을 설치하면 여기서 고를 수 있습니다."
     }
 
+    @objc private func appearanceChanged(_ sender: NSPopUpButton) {
+        let modes = AppearanceMode.allCases
+        let index = sender.indexOfSelectedItem
+        guard index >= 0, index < modes.count else { return }
+        AppSettings.appearanceMode = modes[index]   // 고르는 즉시 모든 창에 적용
+    }
+
     @objc private func terminalChanged(_ sender: NSPopUpButton) {
         AppSettings.terminalApp = sender.indexOfSelectedItem == 1 ? .iTerm : .terminal
         updateTerminalControls()
@@ -197,6 +220,7 @@ final class SettingsViewController: NSViewController {
         super.viewWillAppear()
         updateStartLocationControls()
         updateTerminalControls()
+        appearancePopup.selectItem(at: AppearanceMode.allCases.firstIndex(of: AppSettings.appearanceMode) ?? 0)
         showHiddenCheckbox.state = AppSettings.showHiddenFiles ? .on : .off
         foldersFirstCheckbox.state = AppSettings.foldersFirst ? .on : .off
         switch Permissions.hasFullDiskAccess() {

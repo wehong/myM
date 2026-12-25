@@ -12,7 +12,7 @@
 - 즐겨찾기 추가·이름 변경·순서 바꾸기
 - 외부 라이브러리 없이 Apple 기본 프레임워크만 사용
 
-버전 0.2.0 · [MIT 라이선스](LICENSE)
+버전 0.3.0 · [MIT 라이선스](LICENSE)
 
 ---
 
@@ -39,14 +39,14 @@ xcode-select --install
 
 ### 2. 받아서 압축 풀기
 
-`myM-0.2.0.zip`을 받아 더블클릭해 압축을 풉니다.
+`myM-0.3.0.zip`을 받아 더블클릭해 압축을 풉니다.
 
 ### 3. 설치 스크립트 실행
 
 터미널에서 압축을 푼 폴더로 이동한 뒤 설치 스크립트를 실행합니다.
 
 ```bash
-cd ~/Downloads/myM-0.2.0      # 압축을 푼 위치에 맞게 바꾸세요
+cd ~/Downloads/myM-0.3.0      # 압축을 푼 위치에 맞게 바꾸세요
 bash install.sh
 ```
 
@@ -114,7 +114,7 @@ myM이 모든 폴더를 읽으려면 권한이 필요합니다.
 
 ### 설정 (⌘,)
 
-시작 위치(지정한 폴더 / 마지막으로 작업한 폴더), 숨김 파일 표시, 폴더 우선 정렬, "터미널에서 열기"에 쓸 앱(터미널 / iTerm), 윈도우와 열 폭 초기화
+화면 모드(시스템 설정 따름 / 라이트 / 다크), 시작 위치(지정한 폴더 / 마지막으로 작업한 폴더), 숨김 파일 표시, 폴더 우선 정렬, "터미널에서 열기"에 쓸 앱(터미널 / iTerm), 윈도우와 열 폭 초기화
 
 ---
 
@@ -168,7 +168,7 @@ SIGN_IDENTITY="Apple Development: 이름 (팀ID)" bash install.sh
 install.sh                       환경 확인 → 빌드 → 설치
 build_app.sh                     .app 번들 생성·서명
 Package.swift                    Swift Package (macOS 15, Swift 5 언어 모드)
-Resources/Info.plist             번들 정보 (io.github.wehong.myM, 0.2.0)
+Resources/Info.plist             번들 정보 (io.github.wehong.myM, 0.3.0)
 Resources/AppIcon.icns           앱 아이콘
 Sources/myM/
   main.swift                     진입점

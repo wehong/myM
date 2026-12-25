@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppSettings.registerDefaults()
+        AppSettings.applyAppearance()   // 창을 만들기 전에 화면 모드부터 적용
         NSApp.mainMenu = MainMenu.build(appDelegate: self)
 
         let wc = MainWindowController()
