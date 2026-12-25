@@ -85,9 +85,36 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
         leftPane.setActive(true)
         updateWindowTitle()
+
+        // FN-33: 실행 취소로 파일이 바뀌면 두 페인을 새로 읽는다
+        FileUndo.shared.onChange = { [weak self] in self?.refreshAllPanes() }
+        // UI-42: 툴바 진행 표시
+        TransferCenter.shared.onChange = { [weak self] in self?.updateTransferIndicator() }
+        // FN-55: 인스펙터에서 이름·태그를 바꾸면
+        inspector.onRename = { [weak self] url, newName in
+            guard let self else { return false }
+            let pane = self.leftPane.contains(url) ? self.leftPane : (self.rightPane.contains(url) ? self.rightPane : self.activePane)
+            return pane.renameItem(url, to: newName)
+        }
+        inspector.onChanged = { [weak self] in self?.refreshAllPanes() }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    // MARK: - 실행 취소 관리자 (FN-33)
+
+    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {
+        FileUndo.shared.manager
+    }
+
+    // FN-24: 작업 중에 창을 닫으면 종료 확인으로 넘긴다 (창만 닫히고 작업이 남는 일이 없도록)
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if TransferCenter.shared.hasActiveJobs {
+            NSApp.terminate(nil)
+            return false
+        }
+        return true
+    }
 
     /// 설정 > 일반 > 시작 위치에 따라 페인의 첫 폴더를 정한다.
     private static func startURL(for side: PaneSide) -> URL {
@@ -167,11 +194,44 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         connectServerController.present(over: window)
     }
 
+    /// 파일 > 추출 (⌘E, FN-64): 활성 페인이 보고 있는 외장·네트워크 볼륨을 꺼낸다.
+    @objc func ejectVolume(_ sender: Any?) {
+        guard let volume = ejectableVolume(containing: activePane.currentURL) else {
+            NSSound.beep()
+            return
+        }
+        // 그 볼륨을 보고 있는 페인은 먼저 홈 폴더로 옮긴다
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        for pane in [leftPane, rightPane] where pane.currentURL.path.hasPrefix(volume.path) {
+            pane.navigate(to: home)
+        }
+        let name = FileManager.default.displayName(atPath: volume.path)
+        do {
+            try NSWorkspace.shared.unmountAndEjectDevice(at: volume)
+            AppLog.write(LF("볼륨 추출: %@", "\(volume.path)"))
+        } catch {
+            FileOperations.showError(LF("\"%@\"을(를) 추출할 수 없습니다: %@", "\(name)", "\(error.localizedDescription)"), window: window)
+        }
+    }
+
+    private func ejectableVolume(containing url: URL) -> URL? {
+        let keys: Set<URLResourceKey> = [.volumeURLKey, .volumeIsEjectableKey, .volumeIsRemovableKey, .volumeIsLocalKey, .volumeIsRootFileSystemKey]
+        guard let v = try? url.resourceValues(forKeys: keys), let volume = v.volume,
+              v.volumeIsRootFileSystem != true else { return nil }
+        let ejectable = (v.volumeIsEjectable ?? false) || (v.volumeIsRemovable ?? false) || !(v.volumeIsLocal ?? true)
+        return ejectable ? volume : nil
+    }
+
+    /// 툴바의 진행 표시를 누르면 작업 창을 띄운다
+    @objc func showTransfers(_ sender: Any?) {
+        TransferCenter.shared.showPanel(near: window)
+    }
+
     /// 파일 > 즐겨찾기 추가: 활성 페인의 현재 폴더를 사이드바 즐겨찾기에 넣는다.
     @objc func addToFavorites(_ sender: Any?) {
         let url = activePane.currentURL
         if sidebar.isFavorite(url) {
-            FileOperations.showError("\"\(FileManager.default.displayName(atPath: url.path))\" 폴더는 이미 즐겨찾기에 있습니다.", window: window)
+            FileOperations.showError(LF("\"%@\" 폴더는 이미 즐겨찾기에 있습니다.", "\(FileManager.default.displayName(atPath: url.path))"), window: window)
             return
         }
         FavoritesStore.add(url)
@@ -221,12 +281,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         static let move = NSToolbarItem.Identifier("moveToOther")
         static let trash = NSToolbarItem.Identifier("trash")
         static let hidden = NSToolbarItem.Identifier("hidden")
+        static let progress = NSToolbarItem.Identifier("transferProgress")
+    }
+
+    /// UI-42: 진행 중인 작업이 있을 때만 보이는 진행 막대
+    private lazy var transferIndicator: TransferIndicatorView = {
+        let view = TransferIndicatorView()
+        view.target = self
+        view.action = #selector(showTransfers(_:))
+        return view
+    }()
+
+    private func updateTransferIndicator() {
+        transferIndicator.update(TransferCenter.shared.summary)
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [.toggleSidebar, ToolbarID.back, ToolbarID.forward, .flexibleSpace,
          ToolbarID.newFolder, ToolbarID.copy, ToolbarID.move, ToolbarID.trash, ToolbarID.hidden,
-         .flexibleSpace, .toggleInspector]
+         .flexibleSpace, ToolbarID.progress, .toggleInspector]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -248,20 +321,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             return item
         }
         switch itemIdentifier {
+        case ToolbarID.progress:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = L("작업")
+            item.paletteLabel = L("작업 진행")
+            item.toolTip = L("진행 중인 작업 (누르면 작업 창)")
+            item.view = transferIndicator
+            return item
         case ToolbarID.back:
-            return make("뒤로", "chevron.left", #selector(FilePaneViewController.goBack(_:)))
+            return make(L("뒤로"), "chevron.left", #selector(FilePaneViewController.goBack(_:)))
         case ToolbarID.forward:
-            return make("앞으로", "chevron.right", #selector(FilePaneViewController.goForward(_:)))
+            return make(L("앞으로"), "chevron.right", #selector(FilePaneViewController.goForward(_:)))
         case ToolbarID.newFolder:
-            return make("새 폴더", "folder.badge.plus", #selector(FilePaneViewController.newFolder(_:)))
+            return make(L("새 폴더"), "folder.badge.plus", #selector(FilePaneViewController.newFolder(_:)))
         case ToolbarID.copy:
-            return make("다른 페인으로 복사 (F5)", "doc.on.doc", #selector(FilePaneViewController.copyToOtherPane(_:)))
+            return make(L("다른 페인으로 복사 (F5)"), "doc.on.doc", #selector(FilePaneViewController.copyToOtherPane(_:)))
         case ToolbarID.move:
-            return make("다른 페인으로 이동 (F6)", "arrow.right.doc.on.clipboard", #selector(FilePaneViewController.moveToOtherPane(_:)))
+            return make(L("다른 페인으로 이동 (F6)"), "arrow.right.doc.on.clipboard", #selector(FilePaneViewController.moveToOtherPane(_:)))
         case ToolbarID.trash:
-            return make("휴지통으로 이동", "trash", #selector(FilePaneViewController.moveToTrash(_:)))
+            return make(L("휴지통으로 이동"), "trash", #selector(FilePaneViewController.moveToTrash(_:)))
         case ToolbarID.hidden:
-            return make("숨김 파일 표시", "eye", #selector(FilePaneViewController.toggleHiddenFiles(_:)))
+            return make(L("숨김 파일 표시"), "eye", #selector(FilePaneViewController.toggleHiddenFiles(_:)))
         default:
             return nil   // .toggleSidebar, .toggleInspector 등 시스템 항목
         }
@@ -353,5 +433,72 @@ final class MainSplitViewController: NSSplitViewController {
             return router
         }
         return super.supplementalTarget(forAction: action, sender: sender)
+    }
+}
+
+/// 툴바의 작업 진행 표시: 작업 수 + 전체 진행 막대. 누르면 작업 창을 연다.
+@MainActor
+final class TransferIndicatorView: NSView {
+    weak var target: AnyObject?
+    var action: Selector?
+
+    private let bar = NSProgressIndicator()
+    private let label = NSTextField(labelWithString: "")
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        bar.style = .bar
+        bar.controlSize = .small
+        bar.minValue = 0
+        bar.maxValue = 1
+        label.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        label.textColor = .secondaryLabelColor
+        for v in [bar, label] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 120),
+            heightAnchor.constraint(equalToConstant: 24),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            bar.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 6),
+            bar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bar.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(L("작업 진행"))
+        update((0, nil))
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func update(_ summary: (count: Int, fraction: Double?)) {
+        let active = summary.count > 0
+        bar.isHidden = !active
+        label.isHidden = !active
+        guard active else {
+            bar.stopAnimation(nil)
+            toolTip = nil
+            return
+        }
+        label.stringValue = LF("%@개", "\(summary.count)")
+        if let fraction = summary.fraction {
+            bar.isIndeterminate = false
+            bar.stopAnimation(nil)
+            bar.doubleValue = fraction
+            toolTip = LF("작업 %@개 · %@%% (누르면 작업 창)", "\(summary.count)", "\(Int(fraction * 100))")
+        } else {
+            bar.isIndeterminate = true
+            bar.startAnimation(nil)
+            toolTip = LF("작업 %@개 준비 중 (누르면 작업 창)", "\(summary.count)")
+        }
+        setAccessibilityValue(toolTip)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !bar.isHidden, let action else { return }
+        NSApp.sendAction(action, to: target, from: self)
     }
 }

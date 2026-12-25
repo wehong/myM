@@ -45,9 +45,9 @@ enum SMBConnector {
         case empty, notSMB, noShare
         var errorDescription: String? {
             switch self {
-            case .empty: return "서버 주소를 입력하세요."
-            case .notSMB: return "SMB 서버만 연결할 수 있습니다. 주소는 smb://로 시작해야 합니다."
-            case .noShare: return "공유 폴더 이름까지 입력하세요. 예: smb://192.168.0.10/share"
+            case .empty: return L("서버 주소를 입력하세요.")
+            case .notSMB: return L("SMB 서버만 연결할 수 있습니다. 주소는 smb://로 시작해야 합니다.")
+            case .noShare: return L("공유 폴더 이름까지 입력하세요. 예: smb://192.168.0.10/share")
             }
         }
     }
@@ -123,16 +123,16 @@ struct SMBError: Error {
     var message: String {
         switch code {
         case EAUTH, EACCES, EPERM:
-            return "사용자 이름이나 암호가 맞지 않거나, 이 공유 폴더에 접근할 권한이 없습니다."
+            return L("사용자 이름이나 암호가 맞지 않거나, 이 공유 폴더에 접근할 권한이 없습니다.")
         case ENOENT:
-            return "공유 폴더를 찾을 수 없습니다. 공유 폴더 이름을 확인하세요."
+            return L("공유 폴더를 찾을 수 없습니다. 공유 폴더 이름을 확인하세요.")
         case EHOSTUNREACH, ENETUNREACH, ETIMEDOUT, ECONNREFUSED, EHOSTDOWN:
-            return "서버에 연결할 수 없습니다. 주소와 네트워크 연결, 서버의 파일 공유 설정을 확인하세요."
+            return L("서버에 연결할 수 없습니다. 주소와 네트워크 연결, 서버의 파일 공유 설정을 확인하세요.")
         case EEXIST:
-            return "이미 연결되어 있는 공유 폴더입니다."
+            return L("이미 연결되어 있는 공유 폴더입니다.")
         default:
             let posix = String(cString: strerror(code))
-            return "연결하지 못했습니다. (\(code): \(posix))"
+            return LF("연결하지 못했습니다. (%@: %@)", "\(code)", "\(posix)")
         }
     }
 }
@@ -145,8 +145,8 @@ final class ConnectServerController: NSWindowController, NSComboBoxDelegate {
     var onConnected: ((URL) -> Void)?
 
     private let addressBox = NSComboBox()
-    private let userRadio = NSButton(radioButtonWithTitle: "등록된 사용자", target: nil, action: nil)
-    private let guestRadio = NSButton(radioButtonWithTitle: "게스트", target: nil, action: nil)
+    private let userRadio = NSButton(radioButtonWithTitle: L("등록된 사용자"), target: nil, action: nil)
+    private let guestRadio = NSButton(radioButtonWithTitle: L("게스트"), target: nil, action: nil)
     private let userField = NSTextField()
     private let passwordField = NSSecureTextField()
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
@@ -160,7 +160,7 @@ final class ConnectServerController: NSWindowController, NSComboBoxDelegate {
     init() {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 300),
                             styleMask: [.titled], backing: .buffered, defer: false)
-        panel.title = "서버에 연결"
+        panel.title = L("서버에 연결")
         super.init(window: panel)
         buildUI()
         reloadServerList()
@@ -171,7 +171,7 @@ final class ConnectServerController: NSWindowController, NSComboBoxDelegate {
     private func buildUI() {
         guard let window else { return }
 
-        addressBox.placeholderString = "smb://서버주소/공유폴더"
+        addressBox.placeholderString = L("smb://서버주소/공유폴더")
         addressBox.completes = true
         addressBox.delegate = self
         addressBox.numberOfVisibleItems = 10
@@ -182,30 +182,30 @@ final class ConnectServerController: NSWindowController, NSComboBoxDelegate {
         guestRadio.action = #selector(modeChanged(_:))
         userRadio.state = .on
 
-        userField.placeholderString = "사용자 이름"
-        passwordField.placeholderString = "암호"
+        userField.placeholderString = L("사용자 이름")
+        passwordField.placeholderString = L("암호")
 
         statusLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         statusLabel.textColor = .secondaryLabelColor
-        statusLabel.stringValue = "암호는 저장하지 않습니다. 연결할 때마다 입력하세요."
+        statusLabel.stringValue = L("암호는 저장하지 않습니다. 연결할 때마다 입력하세요.")
 
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
 
-        connectButton = NSButton(title: "연결", target: self, action: #selector(connectClicked(_:)))
+        connectButton = NSButton(title: L("연결"), target: self, action: #selector(connectClicked(_:)))
         connectButton.keyEquivalent = "\r"
-        cancelButton = NSButton(title: "취소", target: self, action: #selector(cancelClicked(_:)))
+        cancelButton = NSButton(title: L("취소"), target: self, action: #selector(cancelClicked(_:)))
         cancelButton.keyEquivalent = "\u{1b}"
-        forgetButton = NSButton(title: "목록에서 지우기", target: self, action: #selector(forgetClicked(_:)))
+        forgetButton = NSButton(title: L("목록에서 지우기"), target: self, action: #selector(forgetClicked(_:)))
         forgetButton.controlSize = .small
 
         let grid = NSGridView(views: [
-            [label("서버 주소:"), addressBox],
+            [label(L("서버 주소:")), addressBox],
             [NSGridCell.emptyContentView, forgetButton],
-            [label("연결 방식:"), NSStackView(views: [userRadio, guestRadio])],
-            [label("이름:"), userField],
-            [label("암호:"), passwordField],
+            [label(L("연결 방식:")), NSStackView(views: [userRadio, guestRadio])],
+            [label(L("이름:")), userField],
+            [label(L("암호:")), passwordField],
         ])
         grid.column(at: 0).xPlacement = .trailing
         grid.rowSpacing = 8
@@ -327,12 +327,12 @@ final class ConnectServerController: NSWindowController, NSComboBoxDelegate {
         let guest = guestRadio.state == .on
         let user = userField.stringValue.trimmingCharacters(in: .whitespaces)
         if !guest && user.isEmpty && url.user == nil {
-            showStatus("사용자 이름을 입력하거나 게스트로 연결하세요.", isError: true)
+            showStatus(L("사용자 이름을 입력하거나 게스트로 연결하세요."), isError: true)
             return
         }
 
         setConnecting(true)
-        showStatus("\(url.host ?? "서버")에 연결하는 중…", isError: false)
+        showStatus(LF("%@에 연결하는 중…", "\(url.host ?? L("서버"))"), isError: false)
         let password = passwordField.stringValue
         requestID = SMBConnector.mount(url, user: user.isEmpty ? nil : user, password: password,
                                        guest: guest) { [weak self] result in
@@ -358,7 +358,7 @@ final class ConnectServerController: NSWindowController, NSComboBoxDelegate {
                     self.onConnected?(guess)
                 }
             case .failure(let error) where error.isCancelled:
-                self.showStatus("연결을 취소했습니다.", isError: false)
+                self.showStatus(L("연결을 취소했습니다."), isError: false)
             case .failure(let error):
                 self.passwordField.stringValue = ""
                 self.showStatus(error.message, isError: true)
@@ -379,7 +379,7 @@ final class ConnectServerController: NSWindowController, NSComboBoxDelegate {
     /// 메인 윈도우 위에 시트로 띄운다.
     func present(over parent: NSWindow) {
         reloadServerList()
-        showStatus("암호는 저장하지 않습니다. 연결할 때마다 입력하세요.", isError: false)
+        showStatus(L("암호는 저장하지 않습니다. 연결할 때마다 입력하세요."), isError: false)
         setConnecting(false)
         guard let sheet = window else { return }
         parent.beginSheet(sheet)

@@ -3,9 +3,12 @@ import AppKit
 /// 1열: 즐겨찾기와 위치(볼륨). UI-10 ~ UI-13
 final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSMenuDelegate {
     final class Section {
+        /// 접힘 상태를 기억할 때 쓰는 고정 이름 (화면 문구와 달리 언어에 따라 바뀌지 않는다)
+        let id: String
         let title: String
         var entries: [Entry]
-        init(title: String, entries: [Entry]) {
+        init(id: String, title: String, entries: [Entry]) {
+            self.id = id
             self.title = title
             self.entries = entries
         }
@@ -20,8 +23,11 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let detail: String?
         /// 사용자가 추가한 즐겨찾기면 true (삭제·이름 변경 가능)
         let isCustom: Bool
+        /// 최근 위치 항목 (끌어서 순서를 바꿀 수 없다)
+        let isRecent: Bool
         init(url: URL, name: String, icon: NSImage, isVolume: Bool, isEjectable: Bool, detail: String?,
-             isCustom: Bool = false) {
+             isCustom: Bool = false, isRecent: Bool = false) {
+            self.isRecent = isRecent
             self.url = url
             self.name = name
             self.icon = icon
@@ -35,9 +41,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     var onSelect: ((URL) -> Void)?
 
     private static let favoriteDragType = NSPasteboard.PasteboardType("io.github.wehong.myM.sidebar-favorite")
-    private var favoritesSection: Section? { sections.first { $0.title == "즐겨찾기" } }
+    private var favoritesSection: Section? { sections.first { $0.id == "favorites" } }
 
     private let outlineView = NSOutlineView()
+    /// 접어 둔 그룹의 id 목록 (다음 실행 때도 유지)
+    private static let collapsedKey = "sidebarCollapsedSections"
+    /// 목록을 다시 만들며 펼치는 동안에는 사용자 동작으로 기록하지 않는다
+    private var restoringExpansion = false
     private var sections: [Section] = []
     private let headerID = NSUserInterfaceItemIdentifier("SidebarHeader")
     private let entryID = NSUserInterfaceItemIdentifier("SidebarEntry")
@@ -85,12 +95,14 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         nc.addObserver(self, selector: #selector(volumesChanged(_:)), name: NSWorkspace.didRenameVolumeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(volumesChanged(_:)),
                                                name: FavoritesStore.changed, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(recentsChanged(_:)),
+                                               name: RecentLocations.changed, object: nil)
     }
 
     /// 사이드바 즐겨찾기(기본 항목 포함)에 이미 있는 폴더인가
     func isFavorite(_ url: URL) -> Bool {
         let path = url.standardizedFileURL.path
-        return sections.first(where: { $0.title == "즐겨찾기" })?.entries
+        return sections.first(where: { $0.id == "favorites" })?.entries
             .contains { $0.url.standardizedFileURL.path == path } ?? false
     }
 
@@ -151,7 +163,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             let ejectable = (v?.volumeIsEjectable ?? false) || (v?.volumeIsRemovable ?? false) || !(v?.volumeIsLocal ?? true)
             var detail: String? = nil
             if let free = v?.volumeAvailableCapacityForImportantUsage {
-                detail = "남은 공간 \(Formatters.bytes(free))"
+                detail = LF("남은 공간 %@", "\(Formatters.bytes(free))")
             }
             return Entry(url: url, name: name, icon: Self.smallIcon(for: url),
                          isVolume: true, isEjectable: ejectable, detail: detail)
@@ -165,12 +177,49 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             return ia < ib
         }.map(\.element)
 
+        let recents = Self.recentEntries()
+
         sections = [
-            Section(title: "위치", entries: volumes),
-            Section(title: "즐겨찾기", entries: favorites),
+            Section(id: "locations", title: L("위치"), entries: volumes),
+            Section(id: "favorites", title: L("즐겨찾기"), entries: favorites),
         ]
+        if !recents.isEmpty {
+            sections.append(Section(id: "recents", title: L("최근 위치"), entries: recents))
+        }
         outlineView.reloadData()
-        outlineView.expandItem(nil, expandChildren: true)
+        // 사용자가 접어 둔 그룹은 목록을 다시 만들어도 접힌 채로 둔다
+        restoringExpansion = true
+        let collapsed = Set(UserDefaults.standard.stringArray(forKey: Self.collapsedKey) ?? [])
+        for section in sections where !collapsed.contains(section.id) {
+            outlineView.expandItem(section)
+        }
+        restoringExpansion = false
+    }
+
+    /// UI-10: 최근에 연 폴더 (없어진 폴더는 건너뛴다). 기록을 끄면 빈 목록.
+    private static func recentEntries() -> [Entry] {
+        guard AppSettings.recordRecentLocations else { return [] }
+        let fm = FileManager.default
+        return RecentLocations.paths
+            .filter { fm.fileExists(atPath: $0) }
+            .map { path -> Entry in
+                let url = URL(fileURLWithPath: path, isDirectory: true)
+                return Entry(url: url, name: fm.displayName(atPath: path), icon: smallIcon(for: url),
+                             isVolume: false, isEjectable: false, detail: path, isRecent: true)
+            }
+    }
+
+    /// 최근 위치가 바뀌면 그 그룹만 다시 그린다 (폴더를 옮길 때마다 볼륨·즐겨찾기까지 다시 읽지 않도록)
+    @objc private func recentsChanged(_ note: Notification) {
+        let recents = Self.recentEntries()
+        let current = sections.first { $0.id == "recents" }
+        guard let current, !recents.isEmpty else {
+            // 그룹이 새로 생기거나 없어질 때만 전체를 다시 만든다
+            if current != nil || !recents.isEmpty { reloadSections() }
+            return
+        }
+        current.entries = recents
+        outlineView.reloadItem(current, reloadChildren: true)
     }
 
     private static func smallIcon(for url: URL) -> NSImage {
@@ -197,6 +246,25 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     // MARK: - NSOutlineViewDelegate
+
+    // 사용자가 그룹을 접거나 펼치면 기억한다
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        guard !restoringExpansion,
+              let section = notification.userInfo?["NSObject"] as? Section else { return }
+        setCollapsed(section.id, true)
+    }
+
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        guard !restoringExpansion,
+              let section = notification.userInfo?["NSObject"] as? Section else { return }
+        setCollapsed(section.id, false)
+    }
+
+    private func setCollapsed(_ id: String, _ collapsed: Bool) {
+        var ids = Set(UserDefaults.standard.stringArray(forKey: Self.collapsedKey) ?? [])
+        if collapsed { ids.insert(id) } else { ids.remove(id) }
+        UserDefaults.standard.set(Array(ids).sorted(), forKey: Self.collapsedKey)
+    }
 
     func outlineView(_ outlineView: NSOutlineView, isGroupItem item: Any) -> Bool {
         item is Section
@@ -249,7 +317,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     // MARK: - 즐겨찾기 끌어서 순서 바꾸기
 
     func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-        guard let entry = item as? Entry, !entry.isVolume else { return nil }   // 볼륨은 끌 수 없다
+        // 볼륨과 최근 위치는 끌 수 없다
+        guard let entry = item as? Entry, !entry.isVolume, !entry.isRecent else { return nil }
         let pbItem = NSPasteboardItem()
         pbItem.setString(entry.url.standardizedFileURL.path, forType: Self.favoriteDragType)
         return pbItem
@@ -297,27 +366,37 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         menu.removeAllItems()
         let row = outlineView.clickedRow
         guard row >= 0, let entry = outlineView.item(atRow: row) as? Entry else { return }
-        let open = NSMenuItem(title: "열기", action: #selector(openClicked(_:)), keyEquivalent: "")
+        let open = NSMenuItem(title: L("열기"), action: #selector(openClicked(_:)), keyEquivalent: "")
         open.target = self
         open.representedObject = entry.url
         menu.addItem(open)
         if entry.isCustom {
             menu.addItem(.separator())
-            let rename = NSMenuItem(title: "이름 변경…", action: #selector(renameFavoriteClicked(_:)), keyEquivalent: "")
+            let rename = NSMenuItem(title: L("이름 변경…"), action: #selector(renameFavoriteClicked(_:)), keyEquivalent: "")
             rename.target = self
             rename.representedObject = entry
             menu.addItem(rename)
-            let remove = NSMenuItem(title: "즐겨찾기에서 제거", action: #selector(removeFavoriteClicked(_:)), keyEquivalent: "")
+            let remove = NSMenuItem(title: L("즐겨찾기에서 제거"), action: #selector(removeFavoriteClicked(_:)), keyEquivalent: "")
             remove.target = self
             remove.representedObject = entry
             menu.addItem(remove)
         }
+        if entry.isRecent {
+            menu.addItem(.separator())
+            let clear = NSMenuItem(title: L("최근 위치 지우기"), action: #selector(clearRecentsClicked(_:)), keyEquivalent: "")
+            clear.target = self
+            menu.addItem(clear)
+        }
         if entry.isVolume && entry.isEjectable {
-            let eject = NSMenuItem(title: "\"\(entry.name)\" 추출", action: #selector(ejectClicked(_:)), keyEquivalent: "")
+            let eject = NSMenuItem(title: LF("\"%@\" 추출", "\(entry.name)"), action: #selector(ejectClicked(_:)), keyEquivalent: "")
             eject.target = self
             eject.representedObject = entry.url
             menu.addItem(eject)
         }
+    }
+
+    @objc private func clearRecentsClicked(_ sender: NSMenuItem) {
+        RecentLocations.clear()
     }
 
     @objc private func openClicked(_ sender: NSMenuItem) {
@@ -327,13 +406,13 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     @objc private func renameFavoriteClicked(_ sender: NSMenuItem) {
         guard let entry = sender.representedObject as? Entry, let window = view.window else { return }
         let alert = NSAlert()
-        alert.messageText = "즐겨찾기 이름 변경"
-        alert.informativeText = "사이드바에 보이는 이름만 바뀝니다. 폴더 이름은 그대로입니다.\n\(entry.url.path)"
+        alert.messageText = L("즐겨찾기 이름 변경")
+        alert.informativeText = LF("사이드바에 보이는 이름만 바뀝니다. 폴더 이름은 그대로입니다.\n%@", "\(entry.url.path)")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         field.stringValue = entry.name
         alert.accessoryView = field
-        alert.addButton(withTitle: "변경")
-        alert.addButton(withTitle: "취소")
+        alert.addButton(withTitle: L("변경"))
+        alert.addButton(withTitle: L("취소"))
         alert.window.initialFirstResponder = field
         alert.beginSheetModal(for: window) { response in
             guard response == .alertFirstButtonReturn else { return }
@@ -354,7 +433,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             try NSWorkspace.shared.unmountAndEjectDevice(at: url)
         } catch {
             let alert = NSAlert(error: error)
-            alert.messageText = "볼륨을 추출할 수 없습니다"
+            alert.messageText = L("볼륨을 추출할 수 없습니다")
             alert.runModal()
         }
     }

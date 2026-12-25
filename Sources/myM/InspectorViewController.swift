@@ -2,9 +2,15 @@ import AppKit
 import Quartz
 import ImageIO
 import UniformTypeIdentifiers
+import AVFoundation
 
 /// 4열: Quick Look 미리보기 + 속성. UI-30 ~ UI-32, FN-50 ~ FN-55
-final class InspectorViewController: NSViewController {
+final class InspectorViewController: NSViewController, NSTextFieldDelegate {
+    /// 인스펙터에서 이름을 바꿀 때 (성공하면 true). 실행 취소 등록은 페인이 한다.
+    var onRename: ((URL, String) -> Bool)?
+    /// 태그처럼 목록에는 안 보이는 속성을 바꾼 뒤 알린다
+    var onChanged: (() -> Void)?
+
     private var previewView: QLPreviewView!
     /// Quick Look이 텍스트로 보여 주지 않는 파일(.bat 등)의 내용을 직접 보여 주는 창
     private var textScroll: NSScrollView!
@@ -14,6 +20,8 @@ final class InspectorViewController: NSViewController {
     private var shownURL: URL?
     private var folderSizeTask: Task<Void, Never>?
     private weak var folderSizeField: NSTextField?
+    private weak var tagsField: NSTextField?
+    private var mediaTask: Task<Void, Never>?
 
     override func loadView() {
         let root = NSView()
@@ -27,6 +35,8 @@ final class InspectorViewController: NSViewController {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.maximumNumberOfLines = 3
         titleLabel.isSelectable = true
+        titleLabel.delegate = self
+        titleLabel.setAccessibilityLabel(L("이름"))
 
         propertiesContainer.orientation = .vertical
         propertiesContainer.alignment = .leading
@@ -104,6 +114,9 @@ final class InspectorViewController: NSViewController {
         guard isViewLoaded else { return }
         folderSizeTask?.cancel()
         folderSizeTask = nil
+        mediaTask?.cancel()
+        mediaTask = nil
+        setTitleEditable(false)
         clearProperties()
         previewView.isHidden = urls.count != 1   // 빈 미리보기 상자도 보이지 않게
         textScroll.isHidden = true
@@ -120,16 +133,16 @@ final class InspectorViewController: NSViewController {
             // UI-31: 여러 개 선택 시 개수와 총 크기
             shownURL = nil
             previewView.previewItem = nil
-            titleLabel.stringValue = "\(urls.count)개 항목 선택"
+            titleLabel.stringValue = LF("%@개 항목 선택", "\(urls.count)")
             var total: Int64 = 0
             var folders = 0
             for url in urls {
                 let v = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
                 if v?.isDirectory == true { folders += 1 } else { total += Int64(v?.fileSize ?? 0) }
             }
-            addRow("파일 크기 합계", Formatters.bytes(total))
+            addRow(L("파일 크기 합계"), Formatters.bytes(total))
             if folders > 0 {
-                addRow("폴더", "\(folders)개 (크기 합계에서 제외)")
+                addRow(L("폴더"), LF("%@개 (크기 합계에서 제외)", "\(folders)"))
             }
         }
     }
@@ -144,7 +157,15 @@ final class InspectorViewController: NSViewController {
         ]
         keys.formUnion(CloudState.resourceKeys)
         let v = try? url.resourceValues(forKeys: keys)
-        titleLabel.stringValue = v?.localizedName ?? url.lastPathComponent
+        // UI-32: 이름은 여기서 바로 바꿀 수 있다. 시스템이 현지화한 폴더 이름(데스크탑 등)은 바꾸지 않는다.
+        let localized = v?.localizedName ?? url.lastPathComponent
+        let systemLocalized = v?.isDirectory == true && localized != url.lastPathComponent
+        if systemLocalized {
+            titleLabel.stringValue = localized
+        } else {
+            titleLabel.stringValue = url.lastPathComponent
+            setTitleEditable(onRename != nil)
+        }
 
         // FN-50: .bat 같은 텍스트 파일은 직접 읽어서 보여 준다.
         // iCloud에만 있는 파일은 읽으면 다운로드가 시작되므로 건너뛴다.
@@ -164,51 +185,134 @@ final class InspectorViewController: NSViewController {
             previewView.previewItem = url as NSURL
         }
 
-        addRow("종류", v?.localizedTypeDescription ?? "--")
+        addRow(L("종류"), v?.localizedTypeDescription ?? "--")
         if let textPreview {
-            addRow("미리보기", "텍스트 (\(textPreview.encodingName))"
-                   + (textPreview.truncated ? ", 앞부분 \(TextPreview.maxBytes / 1024)KB만 표시" : ""))
+            addRow(L("미리보기"), LF("텍스트 (%@)", "\(textPreview.encodingName)")
+                   + (textPreview.truncated ? LF(", 앞부분 %@KB만 표시", "\(TextPreview.maxBytes / 1024)") : ""))
         }
 
         // FN-52 크기. 폴더는 백그라운드에서 계산 (FN-54)
         if v?.isDirectory == true {
-            let field = addRow("크기", "계산 중…")
-            folderSizeField = field
-            startFolderSize(url)
+            if AppSettings.autoFolderSize {
+                let field = addRow(L("크기"), L("계산 중…"))
+                folderSizeField = field
+                startFolderSize(url)
+            } else {
+                // 설정에서 자동 계산을 끄면 버튼을 눌렀을 때만 계산한다
+                let field = addRow(L("크기"), "--")
+                folderSizeField = field
+                let button = NSButton(title: L("크기 계산"), target: self, action: #selector(calculateFolderSize(_:)))
+                button.controlSize = .small
+                button.bezelStyle = .rounded
+                propertiesContainer.addArrangedSubview(button)
+            }
         } else {
-            addRow("크기", Formatters.bytesDetailed(Int64(v?.fileSize ?? 0)))
+            addRow(L("크기"), Formatters.bytesDetailed(Int64(v?.fileSize ?? 0)))
         }
 
-        addRow("위치", url.deletingLastPathComponent().path)
-        addRow("생성일", Formatters.dateString(v?.creationDate))
-        addRow("수정일", Formatters.dateString(v?.contentModificationDate))
-        addRow("마지막으로 연 날짜", Formatters.dateString(v?.contentAccessDate))
+        addRow(L("#인스펙터:위치"), url.deletingLastPathComponent().path)
+        addRow(L("생성일"), Formatters.dateString(v?.creationDate))
+        addRow(L("수정일"), Formatters.dateString(v?.contentModificationDate))
+        addRow(L("마지막으로 연 날짜"), Formatters.dateString(v?.contentAccessDate))
 
         if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) {
             let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
             let owner = attrs[.ownerAccountName] as? String ?? "?"
             let group = attrs[.groupOwnerAccountName] as? String ?? "?"
-            addRow("권한", "\(Formatters.permissions(mode))  \(owner):\(group)")
+            addRow(L("권한"), "\(Formatters.permissions(mode))  \(owner):\(group)")
         }
 
         if let v {
             let cloud = CloudState.read(v)
             if cloud.isCloud {
-                addRow("iCloud", cloud.state?.label ?? "이 Mac에 다운로드됨")
+                addRow("iCloud", cloud.state?.label ?? L("이 Mac에 다운로드됨"))
             }
         }
 
-        if let tags = v?.tagNames, !tags.isEmpty {
-            addRow("태그", tags.joined(separator: ", "))
-        }
+        // 태그: 쉼표로 구분해 입력하고 Return
+        let tags = addRow(L("태그"), (v?.tagNames ?? []).joined(separator: ", "))
+        tags.isEditable = true
+        tags.isBezeled = true
+        tags.bezelStyle = .roundedBezel
+        tags.drawsBackground = true
+        tags.placeholderString = L("쉼표로 구분 (예: 업무, 중요)")
+        tags.delegate = self
+        tags.setAccessibilityLabel(L("태그"))
+        tagsField = tags
 
         // FN-53 형식별 추가 속성 (최초본: 심볼릭 링크 원본, 이미지 해상도)
         if v?.isSymbolicLink == true,
            let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) {
-            addRow("원본", dest)
+            addRow(L("원본"), dest)
         }
         if let type = v?.contentType, type.conforms(to: .image), let size = Self.imagePixelSize(url) {
-            addRow("해상도", "\(size.width) × \(size.height) 픽셀")
+            addRow(L("해상도"), LF("%@ × %@ 픽셀", "\(size.width)", "\(size.height)"))
+        }
+        // FN-53: 소리·동영상의 길이와 화면 크기 (iCloud에만 있는 파일은 건너뛴다)
+        if let type = v?.contentType, !cloudOnly, type.conforms(to: .audiovisualContent) {
+            let field = addRow(L("재생 시간"), L("읽는 중…"))
+            startMediaInfo(url, field: field)
+        }
+    }
+
+    private func startMediaInfo(_ url: URL, field: NSTextField) {
+        mediaTask = Task { [weak self, weak field] in
+            let asset = AVURLAsset(url: url)
+            guard let duration = try? await asset.load(.duration) else {
+                if self?.shownURL == url { field?.stringValue = "--" }
+                return
+            }
+            var dimensions: CGSize?
+            if let track = try? await asset.loadTracks(withMediaType: .video).first,
+               let loaded = try? await track.load(.naturalSize, .preferredTransform) {
+                let r = CGRect(origin: .zero, size: loaded.0).applying(loaded.1)
+                dimensions = CGSize(width: abs(r.width), height: abs(r.height))
+            }
+            guard let self, !Task.isCancelled, self.shownURL == url else { return }
+            field?.stringValue = Formatters.duration(duration.seconds)
+            if let d = dimensions {
+                self.addRow(L("화면 크기"), LF("%@ × %@ 픽셀", "\(Int(d.width))", "\(Int(d.height))"))
+            }
+        }
+    }
+
+    @objc private func calculateFolderSize(_ sender: NSButton) {
+        guard let url = shownURL else { return }
+        sender.isHidden = true
+        folderSizeField?.stringValue = L("계산 중…")
+        startFolderSize(url)
+    }
+
+    // MARK: - 이름·태그 편집
+
+    private func setTitleEditable(_ editable: Bool) {
+        titleLabel.isEditable = editable
+        titleLabel.toolTip = editable ? L("클릭해서 이름 변경") : nil
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, let url = shownURL else { return }
+        if field === titleLabel {
+            let newName = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard newName != url.lastPathComponent else { return }
+            if onRename?(url, newName) != true {
+                field.stringValue = url.lastPathComponent   // 실패하면 원래 이름으로
+            }
+            // 성공하면 페인이 새 항목을 선택하고, 그 선택이 다시 인스펙터로 온다
+        } else if field === tagsField {
+            let tags = field.stringValue.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let current = (try? url.resourceValues(forKeys: [.tagNamesKey]))?.tagNames ?? []
+            guard tags != current else { return }
+            do {
+                try (url as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
+                AppLog.write(LF("태그 변경: %@ → %@", "\(url.path)", "\(tags.joined(separator: ", "))"))
+                onChanged?()
+            } catch {
+                field.stringValue = current.joined(separator: ", ")
+                FileOperations.showError(LF("태그를 바꿀 수 없습니다: %@", "\(error.localizedDescription)"), window: view.window)
+            }
         }
     }
 
@@ -230,7 +334,7 @@ final class InspectorViewController: NSViewController {
     /// 백그라운드에서 계산한 폴더 크기를 화면에 반영한다 (그 사이 선택이 바뀌었으면 버린다).
     private func showFolderSize(_ result: (bytes: Int64, files: Int), for url: URL) {
         guard shownURL == url else { return }
-        folderSizeField?.stringValue = "\(Formatters.bytesDetailed(result.bytes)), 파일 \(result.files)개"
+        folderSizeField?.stringValue = LF("%@, 파일 %@개", "\(Formatters.bytesDetailed(result.bytes))", "\(result.files)")
     }
 
     /// 폴더 안 파일 크기 합계. 작업이 취소되면 nil.
@@ -260,6 +364,7 @@ final class InspectorViewController: NSViewController {
             view.removeFromSuperview()
         }
         folderSizeField = nil
+        tagsField = nil
     }
 
     @discardableResult
@@ -315,7 +420,7 @@ enum TextPreview {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         let data = (try? handle.read(upToCount: maxBytes + 1)) ?? Data()
-        if data.isEmpty { return knownText ? Result(text: "", encodingName: "빈 파일", truncated: false) : nil }
+        if data.isEmpty { return knownText ? Result(text: "", encodingName: L("빈 파일"), truncated: false) : nil }
 
         let truncated = data.count > maxBytes
         guard let decoded = decode(Data(data.prefix(maxBytes))) else { return nil }

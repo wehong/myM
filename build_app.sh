@@ -21,10 +21,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-# 한국어·영어 지원 선언: 이게 있어야 "Downloads" 같은 폴더가 "다운로드"로 표시된다
+# 화면 문구: 시스템 언어가 한국어면 한국어(ko.lproj), 아니면 영어(en.lproj).
+# ko.lproj가 있어야 "Downloads" 같은 폴더도 "다운로드"로 표시된다.
 for lang in ko en; do
-    mkdir -p "$APP/Contents/Resources/$lang.lproj"
-    printf '/* myM */\n' > "$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
+    cp -R "Resources/$lang.lproj" "$APP/Contents/Resources/"
 done
 
 # 인터넷에서 받은 zip에서 복사된 파일에는 격리(quarantine) 속성이 붙어 있을 수 있다.

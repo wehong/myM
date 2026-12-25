@@ -1,5 +1,19 @@
 import AppKit
 
+// MARK: - 화면 문구 (한국어 / 영어)
+
+/// 화면 문구를 이 Mac의 언어로 바꾼다. 키는 한국어 원문이다.
+/// en.lproj/Localizable.strings에 영어, ko.lproj에 원문(한국어)이 있다.
+/// 한국어도 영어도 아닌 언어의 Mac에서는 개발 언어(en)인 영어로 나온다.
+func L(_ key: String) -> String {
+    Bundle.main.localizedString(forKey: key, value: key, table: nil)
+}
+
+/// 값이 끼어드는 문구. 형식 문자열의 %@ 자리에 순서대로 넣는다 (영어 문구는 %2$@처럼 순서를 바꿀 수 있다).
+func LF(_ key: String, _ args: CVarArg...) -> String {
+    String(format: L(key), arguments: args)
+}
+
 // MARK: - 설정값
 
 /// 앱을 시작할 때 두 페인이 열 폴더.
@@ -17,10 +31,18 @@ enum AppSettings {
         static let fdaNoticeSuppressed = "fdaNoticeSuppressed"
         static let terminalApp = "terminalApp"
         static let appearanceMode = "appearanceMode"
+        static let confirmTransfers = "confirmTransfers"
+        static let maxConcurrentTransfers = "maxConcurrentTransfers"
+        static let dateStyle = "dateStyle"
+        static let rowSize = "rowSize"
+        static let autoFolderSize = "autoFolderSize"
+        static let recordRecentLocations = "recordRecentLocations"
     }
 
     static let foldersFirstChanged = Notification.Name("myM.foldersFirstChanged")
     static let showHiddenFilesChanged = Notification.Name("myM.showHiddenFilesChanged")
+    /// 날짜 형식·행 높이가 바뀜 → 목록을 다시 그린다
+    static let viewSettingsChanged = Notification.Name("myM.viewSettingsChanged")
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -29,7 +51,62 @@ enum AppSettings {
             Key.startLocation: StartLocation.fixedFolder.rawValue,
             Key.terminalApp: TerminalApp.terminal.rawValue,
             Key.appearanceMode: AppearanceMode.system.rawValue,
+            Key.confirmTransfers: false,
+            Key.maxConcurrentTransfers: 2,
+            Key.dateStyle: DateDisplayStyle.medium.rawValue,
+            Key.rowSize: RowSize.medium.rawValue,
+            Key.autoFolderSize: true,
+            Key.recordRecentLocations: true,
         ])
+        Formatters.applyDateStyle()
+    }
+
+    /// FN-10: F5/F6 전에 확인 시트를 띄울지 (기본: 끔)
+    static var confirmTransfers: Bool {
+        get { UserDefaults.standard.bool(forKey: Key.confirmTransfers) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.confirmTransfers) }
+    }
+
+    /// FN-22: 동시에 실행할 복사·이동 작업 수 (1~4, 기본 2)
+    static var maxConcurrentTransfers: Int {
+        get { min(4, max(1, UserDefaults.standard.integer(forKey: Key.maxConcurrentTransfers))) }
+        set { UserDefaults.standard.set(min(4, max(1, newValue)), forKey: Key.maxConcurrentTransfers) }
+    }
+
+    static var dateStyle: DateDisplayStyle {
+        get { DateDisplayStyle(rawValue: UserDefaults.standard.string(forKey: Key.dateStyle) ?? "") ?? .medium }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Key.dateStyle)
+            Formatters.applyDateStyle()
+            NotificationCenter.default.post(name: viewSettingsChanged, object: nil)
+        }
+    }
+
+    static var rowSize: RowSize {
+        get { RowSize(rawValue: UserDefaults.standard.string(forKey: Key.rowSize) ?? "") ?? .medium }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Key.rowSize)
+            NotificationCenter.default.post(name: viewSettingsChanged, object: nil)
+        }
+    }
+
+    /// 인스펙터에서 폴더 크기를 자동으로 계산할지 (기본: 켬)
+    /// 최근 위치 기록 (기본: 켬). 끄면 목록을 비우고 사이드바의 "최근 위치"를 숨긴다.
+    static var recordRecentLocations: Bool {
+        get { UserDefaults.standard.bool(forKey: Key.recordRecentLocations) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Key.recordRecentLocations)
+            if newValue {
+                NotificationCenter.default.post(name: RecentLocations.changed, object: nil)
+            } else {
+                RecentLocations.clear()   // 알림도 여기서 나간다
+            }
+        }
+    }
+
+    static var autoFolderSize: Bool {
+        get { UserDefaults.standard.bool(forKey: Key.autoFolderSize) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.autoFolderSize) }
     }
 
     /// 화면 모드. 바꾸면 바로 앱 전체에 적용한다.
@@ -88,6 +165,92 @@ enum AppSettings {
     }
 }
 
+// MARK: - 보기 설정 (설정 > 보기)
+
+enum DateDisplayStyle: String, CaseIterable {
+    case short, medium, long
+
+    /// "짧게 (26. 12. 25. 오후 3:04)"처럼 이 Mac의 언어·지역 형식으로 보기를 붙인다
+    var title: String {
+        let name: String
+        switch self {
+        case .short: name = L("짧게")
+        case .medium: name = L("보통")
+        case .long: name = L("길게")
+        }
+        let f = DateFormatter()
+        configure(f)
+        return "\(name) (\(f.string(from: Date())))"
+    }
+
+    /// 목록·인스펙터의 날짜 형식을 정한다.
+    /// "짧게"는 연도를 두 자리로 직접 지정한다. 한국어 지역 형식에서는 시스템의 짧은 형식이
+    /// 보통 형식과 똑같이 "2026. 12. 25."로 나오기 때문이다 (영어는 12/25/26 그대로).
+    func configure(_ f: DateFormatter) {
+        switch self {
+        case .short:
+            f.locale = .current
+            f.setLocalizedDateFormatFromTemplate("yyMMdd jmm")
+        case .medium:
+            f.dateStyle = .medium
+            f.timeStyle = .short
+        case .long:
+            f.dateStyle = .long
+            f.timeStyle = .medium
+        }
+    }
+}
+
+enum RowSize: String, CaseIterable {
+    case small, medium, large
+
+    var title: String {
+        switch self {
+        case .small: return L("작게")
+        case .medium: return L("보통")
+        case .large: return L("크게")
+        }
+    }
+
+    var rowHeight: CGFloat {
+        switch self {
+        case .small: return 18
+        case .medium: return 20
+        case .large: return 24
+        }
+    }
+}
+
+// MARK: - 최근 위치 (UI-10)
+
+/// 페인에서 들어갔던 폴더 (최근 것부터 8개)
+enum RecentLocations {
+    static let changed = Notification.Name("myM.recentLocationsChanged")
+    private static let key = "recentLocations"
+    static let limit = 8
+
+    static var paths: [String] {
+        get { UserDefaults.standard.stringArray(forKey: key) ?? [] }
+        set {
+            UserDefaults.standard.set(Array(newValue.prefix(limit)), forKey: key)
+            NotificationCenter.default.post(name: changed, object: nil)
+        }
+    }
+
+    static func add(_ url: URL) {
+        guard AppSettings.recordRecentLocations else { return }
+        let path = url.standardizedFileURL.path
+        guard paths.first != path else { return }
+        var list = paths.filter { $0 != path }
+        list.insert(path, at: 0)
+        paths = list
+    }
+
+    static func clear() {
+        paths = []
+    }
+}
+
 // MARK: - 화면 모드
 
 enum AppearanceMode: String, CaseIterable {
@@ -97,9 +260,9 @@ enum AppearanceMode: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .system: return "시스템 설정 따름"
-        case .light: return "라이트"
-        case .dark: return "다크"
+        case .system: return L("시스템 설정 따름")
+        case .light: return L("라이트")
+        case .dark: return L("다크")
         }
     }
 
@@ -222,9 +385,9 @@ enum CloudState: Sendable {
 
     var label: String {
         switch self {
-        case .notDownloaded: return "iCloud에만 있음"
-        case .downloading: return "다운로드 중"
-        case .uploading: return "업로드 중"
+        case .notDownloaded: return L("iCloud에만 있음")
+        case .downloading: return L("다운로드 중")
+        case .uploading: return L("업로드 중")
         }
     }
 
@@ -342,6 +505,22 @@ enum Formatters {
         return f
     }()
 
+    /// 설정 > 보기 > 날짜 형식을 목록·인스펙터의 날짜에 적용한다
+    static func applyDateStyle() {
+        date.dateFormat = nil
+        date.dateStyle = .none
+        date.timeStyle = .none
+        AppSettings.dateStyle.configure(date)
+    }
+
+    /// 재생 시간: 1:05, 1:02:03
+    static func duration(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "--" }
+        let total = Int(seconds.rounded())
+        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+    }
+
     static let byteCount: ByteCountFormatter = {
         let f = ByteCountFormatter()
         f.countStyle = .file
@@ -360,7 +539,7 @@ enum Formatters {
 
     static func bytesDetailed(_ value: Int64) -> String {
         let exact = number.string(from: NSNumber(value: value)) ?? "\(value)"
-        return "\(bytes(value)) (\(exact)바이트)"
+        return LF("%@ (%@바이트)", "\(bytes(value))", "\(exact)")
     }
 
     static func dateString(_ date: Date?) -> String {

@@ -7,6 +7,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppSettings.registerDefaults()
         AppSettings.applyAppearance()   // 창을 만들기 전에 화면 모드부터 적용
+        AppLog.pruneOldLogs()            // NF-22: 30일 지난 로그 정리
+        AppLog.write(LF("myM %@ 시작", "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")"))
         NSApp.mainMenu = MainMenu.build(appDelegate: self)
 
         let wc = MainWindowController()
@@ -20,6 +22,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    /// FN-24: 복사·이동 중에 끝내려 하면 경고한다. 끝내기로 하면 작업을 모두 취소하고,
+    /// 반쯤 복사된 파일이 정리된 뒤에 종료한다.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard TransferCenter.shared.hasActiveJobs else { return .terminateNow }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("진행 중인 작업이 있습니다")
+        alert.informativeText = L("지금 종료하면 진행 중인 복사·이동을 취소합니다. 끝나지 않은 항목은 원래 자리에 그대로 남습니다.")
+        alert.addButton(withTitle: L("작업 계속"))
+        alert.addButton(withTitle: L("취소하고 종료"))
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        AppLog.write(L("종료: 진행 중인 작업 취소"))
+        TransferCenter.shared.cancelAll {
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        AppLog.write(L("myM 종료"))
     }
 
     @objc func showSettings(_ sender: Any?) {
@@ -43,18 +67,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "전체 디스크 접근 권한이 꺼져 있습니다"
-        alert.informativeText = """
+        alert.messageText = L("전체 디스크 접근 권한이 꺼져 있습니다")
+        alert.informativeText = L("""
             이 권한이 없으면 일부 폴더(메일, Safari, 다른 앱의 데이터 등)를 열 수 없습니다.
 
             1. 아래 "시스템 설정 열기"를 누릅니다.
             2. 전체 디스크 접근 권한 목록에서 myM을 켭니다. 없으면 '+'로 myM을 추가합니다.
             3. myM을 종료했다가 다시 실행합니다.
-            """
-        alert.addButton(withTitle: "시스템 설정 열기")
-        alert.addButton(withTitle: "나중에")
+            """)
+        alert.addButton(withTitle: L("시스템 설정 열기"))
+        alert.addButton(withTitle: L("나중에"))
         alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = "다시 보지 않기"
+        alert.suppressionButton?.title = L("다시 보지 않기")
         alert.beginSheetModal(for: window) { response in
             if alert.suppressionButton?.state == .on {
                 UserDefaults.standard.set(true, forKey: AppSettings.Key.fdaNoticeSuppressed)

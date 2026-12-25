@@ -1,4 +1,5 @@
 import AppKit
+import Quartz
 
 // MARK: - 테이블 뷰
 
@@ -20,6 +21,8 @@ final class PaneTableView: NSTableView {
             pane?.beginRename()
         case 120:       // F2: 이름 변경
             pane?.beginRename()
+        case 49 where event.modifierFlags.intersection([.command, .option, .control]).isEmpty:
+            pane?.toggleQuickLook()   // Space: Quick Look 전체 창 (FN-51)
         default:
             super.keyDown(with: event)
         }
@@ -99,9 +102,9 @@ final class FilePaneViewController: NSViewController,
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
         activeIndicator.translatesAutoresizingMaskIntoConstraints = false
 
-        backButton = iconButton("chevron.left", "뒤로", #selector(goBack(_:)))
-        forwardButton = iconButton("chevron.right", "앞으로", #selector(goForward(_:)))
-        upButton = iconButton("arrow.up", "상위 폴더", #selector(goUp(_:)))
+        backButton = iconButton("chevron.left", L("뒤로"), #selector(goBack(_:)))
+        forwardButton = iconButton("chevron.right", L("앞으로"), #selector(goForward(_:)))
+        upButton = iconButton("arrow.up", L("상위 폴더"), #selector(goUp(_:)))
 
         // UI-21: 경로 표시줄
         pathControl.pathStyle = .standard
@@ -175,7 +178,8 @@ final class FilePaneViewController: NSViewController,
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.allowsMultipleSelection = true
         tableView.allowsColumnReordering = true
-        tableView.rowHeight = 20
+        tableView.rowHeight = AppSettings.rowSize.rowHeight
+        tableView.setAccessibilityLabel(side == .left ? L("왼쪽 페인 파일 목록") : L("오른쪽 페인 파일 목록"))
         tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         tableView.dataSource = self
         tableView.delegate = self
@@ -183,10 +187,10 @@ final class FilePaneViewController: NSViewController,
         tableView.doubleAction = #selector(tableDoubleClicked(_:))
 
         // UI-22: 이름, 크기, 수정일, 종류
-        addColumn(Column.name, "이름", width: 260, sortKey: "name")
-        addColumn(Column.size, "크기", width: 80, sortKey: "size")
-        addColumn(Column.date, "수정일", width: 150, sortKey: "date")
-        addColumn(Column.kind, "종류", width: 120, sortKey: "kind")
+        addColumn(Column.name, L("이름"), width: 260, sortKey: "name")
+        addColumn(Column.size, L("크기"), width: 80, sortKey: "size")
+        addColumn(Column.date, L("수정일"), width: 150, sortKey: "date")
+        addColumn(Column.kind, L("종류"), width: 120, sortKey: "kind")
         tableView.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
 
         // 오른쪽 클릭 메뉴 (4.8)
@@ -216,6 +220,7 @@ final class FilePaneViewController: NSViewController,
         let button = NSButton(image: image, target: self, action: action)
         button.isBordered = false
         button.toolTip = label
+        button.setAccessibilityLabel(label)   // NF-31: VoiceOver
         return button
     }
 
@@ -225,7 +230,17 @@ final class FilePaneViewController: NSViewController,
                                                name: AppSettings.foldersFirstChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(hiddenSettingChanged(_:)),
                                                name: AppSettings.showHiddenFilesChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(viewSettingsChanged(_:)),
+                                               name: AppSettings.viewSettingsChanged, object: nil)
         reload()   // 앱을 시작할 때는 아무것도 선택하지 않는다
+    }
+
+    /// 설정 > 보기의 행 높이·날짜 형식이 바뀌면 다시 그린다
+    @objc private func viewSettingsChanged(_ note: Notification) {
+        let keep = tableView.selectedRowIndexes
+        tableView.rowHeight = AppSettings.rowSize.rowHeight
+        tableView.reloadData()
+        tableView.selectRowIndexes(keep, byExtendingSelection: false)
     }
 
     @objc private func hiddenSettingChanged(_ note: Notification) {
@@ -270,6 +285,7 @@ final class FilePaneViewController: NSViewController,
         }
         currentURL = target
         UserDefaults.standard.set(target.path, forKey: side.defaultsKey)   // UI-07
+        RecentLocations.add(target)                                       // UI-10 최근 위치
         host?.paneDidNavigate(self)
         reload(select: select, selectFirst: select == nil)
     }
@@ -287,7 +303,13 @@ final class FilePaneViewController: NSViewController,
         watchIfNeeded(directory)
 
         Task.detached(priority: .userInitiated) { [weak self] in
+            let started = Date()
             let result = Result { try DirectoryLoader.load(directory, showHidden: hidden) }
+            // NF-02 확인용: 큰 폴더나 느린 읽기는 로그에 남긴다
+            let elapsed = Date().timeIntervalSince(started)
+            if case .success(let list) = result, list.count >= 1000 || elapsed > 0.5 {
+                AppLog.write(LF("폴더 읽기: %@ — %@개, %@ms", "\(directory.path)", "\(list.count)", "\(Int(elapsed * 1000))"))
+            }
             await self?.apply(result, generation: generation, select: select, keep: keep, selectFirst: selectFirst)
         }
     }
@@ -304,9 +326,9 @@ final class FilePaneViewController: NSViewController,
             items = []
             messageLabel.isHidden = false
             if Permissions.isPermissionError(error) {
-                messageLabel.stringValue = "접근 권한 없음\n\n이 폴더를 읽을 권한이 없습니다. 보호된 폴더라면 설정 > 권한에서 전체 디스크 접근 권한을 확인하세요."
+                messageLabel.stringValue = L("접근 권한 없음\n\n이 폴더를 읽을 권한이 없습니다. 보호된 폴더라면 설정 > 권한에서 전체 디스크 접근 권한을 확인하세요.")
             } else {
-                messageLabel.stringValue = "폴더를 읽을 수 없습니다\n\n\(error.localizedDescription)"
+                messageLabel.stringValue = LF("폴더를 읽을 수 없습니다\n\n%@", "\(error.localizedDescription)")
             }
         }
         tableView.reloadData()
@@ -393,18 +415,18 @@ final class FilePaneViewController: NSViewController,
     // UI-41
     private func updateStatus() {
         let selection = tableView.selectedRowIndexes
-        var parts = ["항목 \(items.count)개"]
+        var parts = [LF("항목 %@개", "\(items.count)")]
         if !selection.isEmpty {
             let bytes = selection.reduce(Int64(0)) { sum, row in
                 row < items.count ? sum + (items[row].size ?? 0) : sum
             }
-            parts.append("선택 \(selection.count)개 (\(Formatters.bytes(bytes)))")
+            parts.append(LF("선택 %@개 (%@)", "\(selection.count)", "\(Formatters.bytes(bytes))"))
         }
         if let free = try? currentURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage {
-            parts.append("남은 공간 \(Formatters.bytes(free))")
+            parts.append(LF("남은 공간 %@", "\(Formatters.bytes(free))"))
         }
-        if showHidden { parts.append("숨김 파일 표시 중") }
+        if showHidden { parts.append(L("숨김 파일 표시 중")) }
         statusLabel.stringValue = parts.joined(separator: " · ")
     }
 
@@ -491,6 +513,7 @@ final class FilePaneViewController: NSViewController,
     func tableViewSelectionDidChange(_ notification: Notification) {
         updateStatus()
         host?.pane(self, selectionChanged: selectedURLs)
+        reloadQuickLookIfShowing()
     }
 
     // FN-07: 이름 첫 글자로 이동
@@ -573,20 +596,20 @@ final class FilePaneViewController: NSViewController,
     @objc func goToPath(_ sender: Any?) {
         guard let window = view.window else { return }
         let alert = NSAlert()
-        alert.messageText = "폴더로 이동"
-        alert.informativeText = "경로를 입력하세요. ~는 홈 폴더를 뜻합니다."
+        alert.messageText = L("폴더로 이동")
+        alert.informativeText = L("경로를 입력하세요. ~는 홈 폴더를 뜻합니다.")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
         field.stringValue = currentURL.path
         alert.accessoryView = field
-        alert.addButton(withTitle: "이동")
-        alert.addButton(withTitle: "취소")
+        alert.addButton(withTitle: L("#폴더로 이동 버튼:이동"))
+        alert.addButton(withTitle: L("취소"))
         alert.window.initialFirstResponder = field
         alert.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
             let path = (field.stringValue.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else {
-                FileOperations.showError("\"\(path)\" 경로를 찾을 수 없습니다.", window: window)
+                FileOperations.showError(LF("\"%@\" 경로를 찾을 수 없습니다.", "\(path)"), window: window)
                 return
             }
             let url = URL(fileURLWithPath: path)
@@ -619,15 +642,56 @@ final class FilePaneViewController: NSViewController,
         transferToOtherPane(.move)
     }
 
-    // FN-10: 확인 없이 바로 실행 (확인 시트 설정은 다음 버전)
+    // FN-10: 기본은 바로 실행. 설정 > 파일 작업에서 켜면 대상 경로를 확인한 뒤 실행한다.
     private func transferToOtherPane(_ mode: TransferMode) {
         guard let host else { return }
         let urls = targetURLs
         guard !urls.isEmpty else { return }
         let destination = host.otherPane(of: self).currentURL
-        FileOperations.transfer(urls, to: destination, mode: mode, window: view.window) { [weak self] in
+        let start = { [weak self] in
+            FileOperations.transfer(urls, to: destination, mode: mode, window: self?.view.window) { [weak self] in
+                self?.host?.refreshAllPanes()
+            }
+        }
+        guard AppSettings.confirmTransfers, let window = view.window else {
+            start()
+            return
+        }
+        let verb = mode == .copy ? L("복사") : L("이동")
+        let alert = NSAlert()
+        alert.messageText = LF("%@개 항목을 %@할까요?", "\(urls.count)", "\(verb)")
+        alert.informativeText = LF("대상: %@", "\(destination.path)")
+        alert.addButton(withTitle: verb)
+        alert.addButton(withTitle: L("취소"))
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn { start() }
+        }
+    }
+
+    // FN-62: 복제 (⌘D), 별칭·심볼릭 링크 만들기
+    @objc func duplicateSelection(_ sender: Any?) {
+        let urls = targetURLs
+        guard !urls.isEmpty else { return }
+        FileOperations.duplicate(urls, window: view.window) { [weak self] in
             self?.host?.refreshAllPanes()
         }
+    }
+
+    @objc func makeAlias(_ sender: Any?) {
+        let created = FileOperations.makeAliases(targetURLs, window: view.window)
+        if let first = created.first { reload(select: first) }
+    }
+
+    @objc func makeSymlink(_ sender: Any?) {
+        let created = FileOperations.makeSymlinks(targetURLs, window: view.window)
+        if let first = created.first { reload(select: first) }
+    }
+
+    // UI-27: 패키지(.app 등) 안으로 들어가기
+    @objc func showPackageContents(_ sender: Any?) {
+        guard let url = targetURLs.first, targetURLs.count == 1,
+              items.first(where: { $0.url == url })?.isPackage == true else { return }
+        navigate(to: url)
     }
 
     @objc func moveToTrash(_ sender: Any?) {
@@ -660,13 +724,15 @@ final class FilePaneViewController: NSViewController,
 
     // FN-60: 새 폴더를 만들고 바로 이름 편집
     @objc func newFolder(_ sender: Any?) {
-        let url = FileOperations.uniqueURL(for: currentURL.appendingPathComponent("새 폴더"))
+        let url = FileOperations.uniqueURL(for: currentURL.appendingPathComponent(L("새 폴더")))
         do {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            FileUndo.shared.registerCreate([url], name: L("새 폴더"))
+            AppLog.write(LF("새 폴더: %@", "\(url.path)"))
             pendingRenameURL = url
             reload(select: url)
         } catch {
-            FileOperations.showError("폴더를 만들 수 없습니다: \(error.localizedDescription)", window: view.window)
+            FileOperations.showError(LF("폴더를 만들 수 없습니다: %@", "\(error.localizedDescription)"), window: view.window)
         }
     }
 
@@ -737,7 +803,7 @@ final class FilePaneViewController: NSViewController,
             catch { errors.append("\(url.lastPathComponent): \(error.localizedDescription)") }
         }
         if !errors.isEmpty {
-            FileOperations.showErrors(title: "다운로드를 시작하지 못했습니다", errors, window: view.window)
+            FileOperations.showErrors(title: L("다운로드를 시작하지 못했습니다"), errors, window: view.window)
         }
         refreshCloudStatusSoon()
     }
@@ -750,7 +816,7 @@ final class FilePaneViewController: NSViewController,
             catch { errors.append("\(url.lastPathComponent): \(error.localizedDescription)") }
         }
         if !errors.isEmpty {
-            FileOperations.showErrors(title: "다운로드를 제거하지 못했습니다", errors, window: view.window)
+            FileOperations.showErrors(title: L("다운로드를 제거하지 못했습니다"), errors, window: view.window)
         }
         refreshCloudStatusSoon()
     }
@@ -823,16 +889,38 @@ final class FilePaneViewController: NSViewController,
             NSSound.beep()
             return
         }
-        let destination = item.url.deletingLastPathComponent().appendingPathComponent(newName)
+        if !renameItem(item.url, to: newName) {
+            field.stringValue = item.displayName
+        }
+    }
+
+    /// 이 페인이 보고 있는 폴더에 있는 항목인가
+    func contains(_ url: URL) -> Bool {
+        url.deletingLastPathComponent().standardizedFileURL.path == currentURL.standardizedFileURL.path
+    }
+
+    /// 이름을 바꾼다 (목록 편집, 인스펙터에서 공통). 성공하면 true. ⌘Z로 되돌릴 수 있다.
+    @discardableResult
+    func renameItem(_ url: URL, to rawName: String) -> Bool {
+        let newName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard newName != url.lastPathComponent else { return true }
+        guard !newName.isEmpty, !newName.contains("/"), newName != ".", newName != ".." else {
+            NSSound.beep()
+            return false
+        }
+        let destination = url.deletingLastPathComponent().appendingPathComponent(newName)
         do {
-            try FileManager.default.moveItem(at: item.url, to: destination)
-            reload(select: destination)
-            if let other = host?.otherPane(of: self), other.currentURL == currentURL {
+            try FileManager.default.moveItem(at: url, to: destination)
+            FileUndo.shared.registerRename(from: url, to: destination)
+            AppLog.write(LF("이름 변경: %@ → %@", "\(url.path)", "\(newName)"))
+            if contains(url) { reload(select: destination) }
+            if let other = host?.otherPane(of: self), other.contains(url) {
                 other.reload(preserveSelection: true)
             }
+            return true
         } catch {
-            field.stringValue = item.displayName
-            FileOperations.showError("이름을 바꿀 수 없습니다: \(error.localizedDescription)", window: view.window)
+            FileOperations.showError(LF("이름을 바꿀 수 없습니다: %@", "\(error.localizedDescription)"), window: view.window)
+            return false
         }
     }
 
@@ -904,23 +992,23 @@ final class FilePaneViewController: NSViewController,
 
         if clicked < 0 {
             // 빈 영역
-            menu.addItem(menuItem("새 폴더", #selector(newFolder(_:))))
-            menu.addItem(menuItem("붙여넣기", #selector(paste(_:))))
+            menu.addItem(menuItem(L("새 폴더"), #selector(newFolder(_:))))
+            menu.addItem(menuItem(L("붙여넣기"), #selector(paste(_:))))
             menu.addItem(.separator())
-            let hidden = menuItem("숨김 파일 표시", #selector(toggleHiddenFiles(_:)))
+            let hidden = menuItem(L("숨김 파일 표시"), #selector(toggleHiddenFiles(_:)))
             hidden.state = showHidden ? .on : .off
             menu.addItem(hidden)
-            menu.addItem(menuItem("새로 고침", #selector(refresh(_:))))
+            menu.addItem(menuItem(L("새로 고침"), #selector(refresh(_:))))
             menu.addItem(.separator())
-            menu.addItem(menuItem("터미널에서 열기", #selector(openInTerminal(_:))))
+            menu.addItem(menuItem(L("터미널에서 열기"), #selector(openInTerminal(_:))))
             return
         }
 
         let urls = targetURLs
-        menu.addItem(menuItem("열기", #selector(openSelection(_:))))
+        menu.addItem(menuItem(L("열기"), #selector(openSelection(_:))))
 
         // FN-41 ~ FN-43: 다음으로 열기
-        let openWith = NSMenuItem(title: "다음으로 열기", action: nil, keyEquivalent: "")
+        let openWith = NSMenuItem(title: L("다음으로 열기"), action: nil, keyEquivalent: "")
         let submenu = NSMenu()
         let candidates = OpenWith.candidates(for: urls)
         if let def = candidates.defaultApp {
@@ -931,30 +1019,38 @@ final class FilePaneViewController: NSViewController,
             submenu.addItem(appMenuItem(app, isDefault: false))
         }
         if candidates.defaultApp == nil && candidates.apps.isEmpty {
-            let none = NSMenuItem(title: "연결할 수 있는 앱 없음", action: nil, keyEquivalent: "")
+            let none = NSMenuItem(title: L("연결할 수 있는 앱 없음"), action: nil, keyEquivalent: "")
             none.isEnabled = false
             submenu.addItem(none)
         }
         submenu.addItem(.separator())
-        submenu.addItem(menuItem("기타…", #selector(openWithOther(_:))))
+        submenu.addItem(menuItem(L("기타…"), #selector(openWithOther(_:))))
         openWith.submenu = submenu
         menu.addItem(openWith)
 
         menu.addItem(.separator())
-        menu.addItem(menuItem("다른 페인으로 복사", #selector(copyToOtherPane(_:))))
-        menu.addItem(menuItem("다른 페인으로 이동", #selector(moveToOtherPane(_:))))
+        menu.addItem(menuItem(L("다른 페인으로 복사"), #selector(copyToOtherPane(_:))))
+        menu.addItem(menuItem(L("다른 페인으로 이동"), #selector(moveToOtherPane(_:))))
         menu.addItem(.separator())
-        menu.addItem(menuItem("이름 변경", #selector(renameSelection(_:))))
-        menu.addItem(menuItem("휴지통으로 이동", #selector(moveToTrash(_:))))
-        if !cloudTargets.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(menuItem("지금 다운로드", #selector(downloadFromICloud(_:))))
-            menu.addItem(menuItem("다운로드 제거 (iCloud에는 유지)", #selector(removeICloudDownload(_:))))
+        menu.addItem(menuItem(L("이름 변경"), #selector(renameSelection(_:))))
+        menu.addItem(menuItem(L("복제"), #selector(duplicateSelection(_:))))
+        menu.addItem(menuItem(L("별칭 만들기"), #selector(makeAlias(_:))))
+        menu.addItem(menuItem(L("심볼릭 링크 만들기"), #selector(makeSymlink(_:))))
+        if urls.count == 1, items.first(where: { $0.url == urls[0] })?.isPackage == true {
+            menu.addItem(menuItem(L("패키지 내용 보기"), #selector(showPackageContents(_:))))
         }
         menu.addItem(.separator())
-        menu.addItem(menuItem("경로 복사", #selector(copyPathToClipboard(_:))))
-        menu.addItem(menuItem("Finder에서 보기", #selector(revealInFinder(_:))))
-        menu.addItem(menuItem("터미널에서 열기", #selector(openInTerminal(_:))))
+        menu.addItem(menuItem(L("훑어보기 (Space)"), #selector(quickLookSelection(_:))))
+        menu.addItem(menuItem(L("휴지통으로 이동"), #selector(moveToTrash(_:))))
+        if !cloudTargets.isEmpty {
+            menu.addItem(.separator())
+            menu.addItem(menuItem(L("지금 다운로드"), #selector(downloadFromICloud(_:))))
+            menu.addItem(menuItem(L("다운로드 제거 (iCloud에는 유지)"), #selector(removeICloudDownload(_:))))
+        }
+        menu.addItem(.separator())
+        menu.addItem(menuItem(L("경로 복사"), #selector(copyPathToClipboard(_:))))
+        menu.addItem(menuItem(L("Finder에서 보기"), #selector(revealInFinder(_:))))
+        menu.addItem(menuItem(L("터미널에서 열기"), #selector(openInTerminal(_:))))
     }
 
     private func menuItem(_ title: String, _ action: Selector) -> NSMenuItem {
@@ -964,12 +1060,28 @@ final class FilePaneViewController: NSViewController,
     }
 
     private func appMenuItem(_ app: URL, isDefault: Bool) -> NSMenuItem {
-        let title = OpenWith.displayName(app) + (isDefault ? " (기본)" : "")
+        let title = OpenWith.displayName(app) + (isDefault ? L(" (기본)") : "")
         let item = NSMenuItem(title: title, action: #selector(openWithApp(_:)), keyEquivalent: "")
         item.target = self
         item.representedObject = app
         item.image = OpenWith.icon(app)
         return item
+    }
+
+    // MARK: - Quick Look 창 제어 (응답자 체인에서 이 페인이 맡는다)
+
+    override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        true
+    }
+
+    override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = self
+        panel.delegate = self
+    }
+
+    override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        panel.dataSource = nil
+        panel.delegate = nil
     }
 
     // MARK: - 메뉴 활성화 조건
@@ -988,14 +1100,74 @@ final class FilePaneViewController: NSViewController,
             return currentURL.path != "/"
         case #selector(openSelection(_:)), #selector(copyToOtherPane(_:)), #selector(moveToOtherPane(_:)),
              #selector(moveToTrash(_:)), #selector(deletePermanently(_:)), #selector(copy(_:)),
-             #selector(copyPathToClipboard(_:)):
+             #selector(copyPathToClipboard(_:)), #selector(duplicateSelection(_:)),
+             #selector(makeAlias(_:)), #selector(makeSymlink(_:)), #selector(quickLookSelection(_:)):
             return !targetURLs.isEmpty
+        case #selector(showPackageContents(_:)):
+            let urls = targetURLs
+            return urls.count == 1 && items.first(where: { $0.url == urls[0] })?.isPackage == true
         case #selector(renameSelection(_:)):
             return tableView.selectedRowIndexes.count == 1
         case #selector(paste(_:)), #selector(pasteAsMove(_:)):
             return !Self.fileURLs(from: NSPasteboard.general).isEmpty
         default:
             return true
+        }
+    }
+}
+
+// MARK: - Quick Look 전체 창 (FN-51)
+
+extension FilePaneViewController: QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    /// Space: Quick Look 창을 열고 닫는다
+    func toggleQuickLook() {
+        guard let panel = QLPreviewPanel.shared() else { return }
+        if QLPreviewPanel.sharedPreviewPanelExists() && panel.isVisible {
+            panel.orderOut(nil)
+        } else if !selectedURLs.isEmpty {
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    @objc func quickLookSelection(_ sender: Any?) {
+        toggleQuickLook()
+    }
+
+    /// 선택이 바뀌면 열려 있는 Quick Look 창도 따라간다
+    func reloadQuickLookIfShowing() {
+        guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(),
+              panel.isVisible, (panel.dataSource as AnyObject?) === self else { return }
+        panel.reloadData()
+    }
+
+    // Quick Look 창은 메인 스레드에서 이 메서드들을 부른다
+    nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        MainActor.assumeIsolated { selectedURLs.count }
+    }
+
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        let url: URL? = MainActor.assumeIsolated {
+            let urls = selectedURLs
+            return index >= 0 && index < urls.count ? urls[index] : nil
+        }
+        return url.map { $0 as NSURL }
+    }
+
+    /// Quick Look 창에서 화살표 키를 누르면 목록의 선택을 옮긴다
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+        MainActor.assumeIsolated {
+            guard let event, event.type == .keyDown else { return false }
+            switch event.keyCode {
+            case 125, 126:   // ↓, ↑
+                tableView.keyDown(with: event)
+                panel.reloadData()
+                return true
+            case 49:         // Space: 닫기
+                panel.orderOut(nil)
+                return true
+            default:
+                return false
+            }
         }
     }
 }

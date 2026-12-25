@@ -10,6 +10,7 @@ final class ProgressCounter: @unchecked Sendable {
     private var currentFileBytes: Int64 = 0
     private var totalBytes: Int64 = 0
     private var cancelled = false
+    private var paused = false
     private var preparing = true
     private var itemIndex = 0
     private var itemName = ""
@@ -19,14 +20,16 @@ final class ProgressCounter: @unchecked Sendable {
         let total: Int64
         let preparing: Bool
         let cancelled: Bool
+        let paused: Bool
         let itemIndex: Int
         let itemName: String
     }
 
     var snapshot: Snapshot {
         lock.lock(); defer { lock.unlock() }
-        return Snapshot(done: min(completedBytes + currentFileBytes, max(totalBytes, completedBytes + currentFileBytes)),
-                        total: totalBytes, preparing: preparing, cancelled: cancelled,
+        let done = completedBytes + currentFileBytes
+        return Snapshot(done: min(done, max(totalBytes, done)),
+                        total: totalBytes, preparing: preparing, cancelled: cancelled, paused: paused,
                         itemIndex: itemIndex, itemName: itemName)
     }
 
@@ -35,8 +38,24 @@ final class ProgressCounter: @unchecked Sendable {
         return cancelled
     }
 
+    var isPaused: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return paused
+    }
+
     func cancel() {
-        lock.lock(); cancelled = true; lock.unlock()
+        lock.lock(); cancelled = true; paused = false; lock.unlock()
+    }
+
+    func setPaused(_ value: Bool) {
+        lock.lock(); paused = value; lock.unlock()
+    }
+
+    /// FN-21: 일시정지 중이면 풀리거나 취소될 때까지 복사 스레드를 멈춘다.
+    func waitIfPaused() {
+        while isPaused && !isCancelled {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
     }
 
     func setTotal(_ bytes: Int64) {
@@ -74,6 +93,7 @@ final class ProgressCounter: @unchecked Sendable {
 private let copyProgressCallback: copyfile_callback_t = { what, stage, state, source, _, context in
     guard let context else { return COPYFILE_CONTINUE }
     let counter = Unmanaged<ProgressCounter>.fromOpaque(context).takeUnretainedValue()
+    counter.waitIfPaused()   // 일시정지: 복사 중인 파일도 그 자리에서 멈춘다
     if counter.isCancelled { return COPYFILE_QUIT }
     if stage == COPYFILE_ERR { return COPYFILE_QUIT }
 
@@ -120,36 +140,42 @@ enum CopyEngine {
         }
     }
 
-    /// 항목 크기 (폴더는 안의 파일 크기 합).
-    static func size(of url: URL) -> Int64 {
+    /// 항목 크기 (폴더는 안의 파일 크기 합)와 그 안에서 가장 큰 파일의 크기.
+    static func measure(_ url: URL) -> (total: Int64, largest: Int64) {
         let keys: [URLResourceKey] = [.fileSizeKey, .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
-        guard let v = try? url.resourceValues(forKeys: Set(keys)) else { return 0 }
+        guard let v = try? url.resourceValues(forKeys: Set(keys)) else { return (0, 0) }
         if v.isDirectory != true || v.isSymbolicLink == true {
-            return Int64(v.fileSize ?? 0)
+            let size = Int64(v.fileSize ?? 0)
+            return (size, size)
         }
         var total: Int64 = 0
+        var largest: Int64 = 0
         guard let enumerator = FileManager.default.enumerator(
             at: url, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true }
-        ) else { return 0 }
+        ) else { return (0, 0) }
         while let next = enumerator.nextObject() {
             guard let fileURL = next as? URL,
                   let fv = try? fileURL.resourceValues(forKeys: Set(keys)),
                   fv.isRegularFile == true else { continue }
-            total += Int64(fv.fileSize ?? 0)
+            let size = Int64(fv.fileSize ?? 0)
+            total += size
+            largest = max(largest, size)
         }
-        return total
+        return (total, largest)
     }
 }
 
-// MARK: - 작업 창 (UI-42, FN-21)
+// MARK: - 작업 (UI-42, FN-21 ~ FN-24)
 
-/// 진행 중인 복사·이동 작업 하나.
+/// 진행 중이거나 차례를 기다리는 복사·이동 작업 하나.
 @MainActor
 final class TransferJob {
     let title: String
     let itemCount: Int
     let counter = ProgressCounter()
-    let startDate = Date()
+    /// 동시 작업 수 제한 때문에 차례를 기다리는 중 (FN-22)
+    fileprivate(set) var isWaiting = true
+    fileprivate var hasSlot = false
 
     init(title: String, itemCount: Int) {
         self.title = title
@@ -157,26 +183,51 @@ final class TransferJob {
     }
 }
 
-/// 작업 목록을 띄우는 작은 창. 작업이 0.4초 넘게 걸릴 때만 나타나고, 모두 끝나면 사라진다.
+/// 작업 목록 창과 동시 실행 관리. 작업이 0.4초 넘게 걸릴 때만 창이 나타나고, 모두 끝나면 사라진다.
 @MainActor
 final class TransferCenter {
     static let shared = TransferCenter()
 
+    /// 작업이 생기거나 끝나거나 진행될 때 (툴바 진행 표시용)
+    var onChange: (() -> Void)?
+
     private var jobs: [ObjectIdentifier: (job: TransferJob, row: TransferRowView)] = [:]
     private var order: [ObjectIdentifier] = []
+    private var runningCount = 0
+    private var waitingQueue: [(job: TransferJob, resume: CheckedContinuation<Void, Never>)] = []
     private var timer: Timer?
     private lazy var panel: NSPanel = makePanel()
     private let stack = NSStackView()
+    private var whenAllFinished: (() -> Void)?
 
     private init() {}
 
-    func start(_ job: TransferJob, near window: NSWindow?) {
+    var hasActiveJobs: Bool { !jobs.isEmpty }
+
+    /// 툴바용 요약: 작업 수와 전체 진행률 (계산 전이면 nil)
+    var summary: (count: Int, fraction: Double?) {
+        var done: Int64 = 0
+        var total: Int64 = 0
+        var known = true
+        for id in order {
+            guard let job = jobs[id]?.job else { continue }
+            let s = job.counter.snapshot
+            if s.preparing { known = false }
+            done += s.done
+            total += s.total
+        }
+        let fraction: Double? = (known && total > 0) ? min(1, Double(done) / Double(total)) : nil
+        return (jobs.count, fraction)
+    }
+
+    func enqueue(_ job: TransferJob, near window: NSWindow?) {
         let id = ObjectIdentifier(job)
         let row = TransferRowView(job: job)
         jobs[id] = (job, row)
         order.append(id)
         stack.addArrangedSubview(row)
         startTimerIfNeeded()
+        onChange?()
 
         // 짧은 작업에는 창을 띄우지 않는다
         Task { @MainActor [weak self] in
@@ -186,18 +237,72 @@ final class TransferCenter {
         }
     }
 
+    /// FN-22: 동시에 실행할 작업 수를 넘으면 앞의 작업이 끝날 때까지 기다린다.
+    static func acquireSlot(for job: TransferJob) async {
+        await shared.acquire(job)
+    }
+
+    private func acquire(_ job: TransferJob) async {
+        if runningCount < AppSettings.maxConcurrentTransfers {
+            runningCount += 1
+            job.hasSlot = true
+            job.isWaiting = false
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waitingQueue.append((job, continuation))
+        }
+        // 차례가 오면 finish()에서 runningCount를 이미 올려 두었다
+        job.hasSlot = true
+        job.isWaiting = false
+    }
+
     func finish(_ job: TransferJob) {
         let id = ObjectIdentifier(job)
         guard let entry = jobs.removeValue(forKey: id) else { return }
         order.removeAll { $0 == id }
         stack.removeArrangedSubview(entry.row)
         entry.row.removeFromSuperview()
+
+        if job.hasSlot {
+            runningCount -= 1
+            job.hasSlot = false
+        }
+        startNextWaiting()
+
         if jobs.isEmpty {
             timer?.invalidate()
             timer = nil
             panel.orderOut(nil)
+            let done = whenAllFinished
+            whenAllFinished = nil
+            done?()
         } else {
             resizePanel()
+        }
+        onChange?()
+    }
+
+    private func startNextWaiting() {
+        while runningCount < AppSettings.maxConcurrentTransfers, !waitingQueue.isEmpty {
+            let next = waitingQueue.removeFirst()
+            runningCount += 1
+            next.resume.resume()
+        }
+    }
+
+    /// FN-24: 앱을 끝낼 때 모든 작업을 취소하고, 다 정리되면 알려 준다.
+    func cancelAll(then completion: @escaping () -> Void) {
+        guard !jobs.isEmpty else { completion(); return }
+        whenAllFinished = completion
+        for id in order {
+            jobs[id]?.job.counter.cancel()
+        }
+        // 차례를 기다리던 작업도 바로 시작시켜 취소된 상태로 끝나게 한다
+        while !waitingQueue.isEmpty {
+            let next = waitingQueue.removeFirst()
+            runningCount += 1
+            next.resume.resume()
         }
     }
 
@@ -216,16 +321,17 @@ final class TransferCenter {
         for id in order {
             jobs[id]?.row.update()
         }
+        onChange?()
     }
 
     private func makePanel() -> NSPanel {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 80),
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 80),
             styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        panel.title = "작업"
+        panel.title = L("작업")
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
@@ -244,13 +350,15 @@ final class TransferCenter {
             stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            content.widthAnchor.constraint(equalToConstant: 420),
+            content.widthAnchor.constraint(equalToConstant: 440),
         ])
         panel.contentView = content
         return panel
     }
 
-    private func showPanel(near window: NSWindow?) {
+    /// 작업 창을 띄운다 (툴바의 진행 표시를 눌렀을 때도).
+    func showPanel(near window: NSWindow?) {
+        guard !jobs.isEmpty else { return }
         resizePanel()
         if !panel.isVisible, let frame = window?.frame {
             // 메인 윈도우 오른쪽 아래에 띄운다
@@ -264,18 +372,24 @@ final class TransferCenter {
         guard let content = panel.contentView else { return }
         content.layoutSubtreeIfNeeded()
         let height = max(60, stack.fittingSize.height)
-        panel.setContentSize(NSSize(width: 420, height: height))
+        panel.setContentSize(NSSize(width: 440, height: height))
     }
 }
 
-/// 작업 창의 한 줄: 제목, 진행 막대, 용량·남은 시간, 취소 버튼.
+/// 작업 창의 한 줄: 제목, 진행 막대, 용량·남은 시간, 일시정지·취소 버튼.
 @MainActor
 final class TransferRowView: NSView {
     private let job: TransferJob
     private let titleLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
     private let bar = NSProgressIndicator()
+    private var pauseButton: NSButton!
     private var cancelButton: NSButton!
+
+    // 속도 계산 (일시정지한 시간은 빼고, 최근 속도에 무게를 둔다)
+    private var lastDone: Int64 = 0
+    private var lastTime = Date()
+    private var speed: Double = 0
 
     init(job: TransferJob) {
         self.job = job
@@ -294,12 +408,14 @@ final class TransferRowView: NSView {
         bar.maxValue = 1
         bar.startAnimation(nil)
 
-        let image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "취소") ?? NSImage()
-        cancelButton = NSButton(image: image, target: self, action: #selector(cancelClicked(_:)))
-        cancelButton.isBordered = false
-        cancelButton.toolTip = "취소"
+        pauseButton = Self.symbolButton("pause.circle.fill", L("일시정지"), target: self, action: #selector(pauseClicked(_:)))
+        cancelButton = Self.symbolButton("xmark.circle.fill", L("취소"), target: self, action: #selector(cancelClicked(_:)))
 
-        for v in [titleLabel, detailLabel, bar, cancelButton!] as [NSView] {
+        let buttons = NSStackView(views: [pauseButton, cancelButton])
+        buttons.orientation = .horizontal
+        buttons.spacing = 4
+
+        for v in [titleLabel, detailLabel, bar, buttons] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
@@ -307,18 +423,18 @@ final class TransferRowView: NSView {
         detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: 388),
+            widthAnchor.constraint(equalToConstant: 408),
             titleLabel.topAnchor.constraint(equalTo: topAnchor),
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            titleLabel.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -8),
+            titleLabel.trailingAnchor.constraint(equalTo: buttons.leadingAnchor, constant: -8),
             bar.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
             bar.leadingAnchor.constraint(equalTo: leadingAnchor),
-            bar.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -8),
-            cancelButton.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
-            cancelButton.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bar.trailingAnchor.constraint(equalTo: buttons.leadingAnchor, constant: -8),
+            buttons.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            buttons.trailingAnchor.constraint(equalTo: trailingAnchor),
             detailLabel.topAnchor.constraint(equalTo: bar.bottomAnchor, constant: 2),
             detailLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
-            detailLabel.trailingAnchor.constraint(equalTo: cancelButton.leadingAnchor, constant: -8),
+            detailLabel.trailingAnchor.constraint(equalTo: buttons.leadingAnchor, constant: -8),
             detailLabel.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         update()
@@ -326,10 +442,32 @@ final class TransferRowView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
+    private static func symbolButton(_ symbol: String, _ label: String, target: AnyObject, action: Selector) -> NSButton {
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label) ?? NSImage()
+        let button = NSButton(image: image, target: target, action: action)
+        button.isBordered = false
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+        return button
+    }
+
+    @objc private func pauseClicked(_ sender: Any?) {
+        let paused = !job.counter.isPaused
+        job.counter.setPaused(paused)
+        let symbol = paused ? "play.circle.fill" : "pause.circle.fill"
+        let label = paused ? L("계속") : L("일시정지")
+        pauseButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        pauseButton.toolTip = label
+        pauseButton.setAccessibilityLabel(label)
+        lastTime = Date()   // 멈춘 시간은 속도 계산에서 뺀다
+        update()
+    }
+
     @objc private func cancelClicked(_ sender: Any?) {
         job.counter.cancel()
         cancelButton.isEnabled = false
-        detailLabel.stringValue = "취소하는 중…"
+        pauseButton.isEnabled = false
+        detailLabel.stringValue = L("취소하는 중…")
     }
 
     func update() {
@@ -338,13 +476,19 @@ final class TransferRowView: NSView {
         titleLabel.stringValue = s.itemName.isEmpty ? job.title : "\(job.title): \(s.itemName)\(position)"
 
         if s.cancelled {
-            detailLabel.stringValue = "취소하는 중…"
+            detailLabel.stringValue = L("취소하는 중…")
+            return
+        }
+        if job.isWaiting {
+            bar.isIndeterminate = true
+            bar.stopAnimation(nil)
+            detailLabel.stringValue = L("대기 중 (앞의 작업이 끝나면 시작합니다)")
             return
         }
         if s.preparing {
             bar.isIndeterminate = true
             bar.startAnimation(nil)
-            detailLabel.stringValue = "크기를 계산하는 중…"
+            detailLabel.stringValue = L("크기를 계산하는 중…")
             return
         }
         bar.stopAnimation(nil)
@@ -353,19 +497,31 @@ final class TransferRowView: NSView {
         bar.doubleValue = min(1, fraction)
 
         var text = "\(Formatters.bytes(s.done)) / \(Formatters.bytes(s.total))"
-        let elapsed = Date().timeIntervalSince(job.startDate)
-        if elapsed > 1.5, s.done > 0, s.total > s.done {
-            let speed = Double(s.done) / elapsed
+        if s.paused {
+            text += L(" · 일시정지됨")
+            detailLabel.stringValue = text
+            return
+        }
+
+        let now = Date()
+        let dt = now.timeIntervalSince(lastTime)
+        if dt >= 0.2 {
+            let instant = Double(max(0, s.done - lastDone)) / dt
+            speed = speed == 0 ? instant : speed * 0.8 + instant * 0.2
+            lastDone = s.done
+            lastTime = now
+        }
+        if speed > 0, s.total > s.done {
             let remaining = Double(s.total - s.done) / speed
-            text += " · \(Formatters.bytes(Int64(speed)))/초 · 남은 시간 \(Self.durationText(remaining))"
+            text += LF(" · %@/초 · 남은 시간 %@", "\(Formatters.bytes(Int64(speed)))", "\(Self.durationText(remaining))")
         }
         detailLabel.stringValue = text
     }
 
     private static func durationText(_ seconds: Double) -> String {
         let s = Int(seconds.rounded())
-        if s < 60 { return "약 \(max(1, s))초" }
-        if s < 3600 { return "약 \(s / 60)분 \(s % 60)초" }
-        return "약 \(s / 3600)시간 \((s % 3600) / 60)분"
+        if s < 60 { return LF("약 %@초", "\(max(1, s))") }
+        if s < 3600 { return LF("약 %@분 %@초", "\(s / 60)", "\(s % 60)") }
+        return LF("약 %@시간 %@분", "\(s / 3600)", "\((s % 3600) / 60)")
     }
 }

@@ -6,13 +6,13 @@ enum TransferMode: Sendable {
 }
 
 enum ConflictChoice: Sendable {
-    case replace, skip, keepBoth
+    case replace, skip, keepBoth, merge
 }
 
 /// 복사·이동·삭제. 충돌 여부는 메인 스레드에서 먼저 묻고, 실제 파일 작업은 백그라운드에서 한다 (FN-20).
 @MainActor
 enum FileOperations {
-    private struct Step: Sendable {
+    struct Step: Sendable {
         let source: URL
         let destination: URL
         let choice: ConflictChoice?
@@ -29,13 +29,14 @@ enum FileOperations {
         let destDir = destinationDir.standardizedFileURL
         var steps: [Step] = []
         var applyToAll: ConflictChoice?
+        var applyToAllFolders: ConflictChoice?
 
         for rawSource in sources {
             let source = rawSource.standardizedFileURL
 
             // FN-17: 자기 자신이나 하위 폴더로는 보낼 수 없다
             if destDir.path == source.path || destDir.path.hasPrefix(source.path + "/") {
-                showError("\"\(source.lastPathComponent)\"을(를) 자기 자신이나 그 하위 폴더로 \(mode == .copy ? "복사" : "이동")할 수 없습니다.", window: window)
+                showError(LF("\"%@\"을(를) 자기 자신이나 그 하위 폴더로 %@할 수 없습니다.", "\(source.lastPathComponent)", "\(mode == .copy ? L("복사") : L("이동"))"), window: window)
                 continue
             }
 
@@ -45,18 +46,27 @@ enum FileOperations {
             let destination = destDir.appendingPathComponent(source.lastPathComponent)
             var choice: ConflictChoice?
             if fm.fileExists(atPath: destination.path) || isBrokenSymlink(destination) {
+                let bothFolders = isRealDirectory(source) && isRealDirectory(destination)
                 if sameFolder {
                     choice = .keepBoth    // 같은 폴더에 복사 = 사본 만들기
-                } else if let all = applyToAll {
+                } else if bothFolders, let all = applyToAllFolders {
+                    choice = all
+                } else if !bothFolders, let all = applyToAll {
                     choice = all
                 } else {
                     guard let answer = askConflict(name: source.lastPathComponent,
-                                                   isFolder: isDirectory(destination),
+                                                   bothFolders: bothFolders,
                                                    moreToCome: sources.count > 1) else {
                         return   // 취소: 작업 전체를 중단
                     }
                     choice = answer.choice
-                    if answer.applyToAll { applyToAll = answer.choice }
+                    if answer.applyToAll {
+                        // 병합은 폴더끼리만 가능하므로 폴더와 파일의 "모두 적용"을 따로 기억한다
+                        if bothFolders { applyToAllFolders = answer.choice } else { applyToAll = answer.choice }
+                        if answer.choice != .merge {
+                            if bothFolders { applyToAll = applyToAll ?? answer.choice } else { applyToAllFolders = applyToAllFolders ?? answer.choice }
+                        }
+                    }
                 }
             }
             if choice == .skip { continue }
@@ -64,31 +74,135 @@ enum FileOperations {
         }
 
         guard !steps.isEmpty else { return }
+        run(steps, mode: mode, title: mode == .copy ? L("복사") : L("이동"),
+            undoName: mode == .copy ? L("복사") : L("이동"), window: window, completion: completion)
+    }
 
-        // FN-21: 작업 창에 진행 상황을 보여 준다
-        let job = TransferJob(title: mode == .copy ? "복사" : "이동", itemCount: steps.count)
+    /// FN-62: 같은 폴더에 "이름 사본"으로 복제한다.
+    static func duplicate(_ urls: [URL], window: NSWindow?, completion: @escaping @MainActor () -> Void) {
+        let steps = urls.map { url -> Step in
+            Step(source: url, destination: duplicateURL(for: url), choice: nil)
+        }
+        guard !steps.isEmpty else { return }
+        run(steps, mode: .copy, title: L("복제"), undoName: L("복제"), window: window, completion: completion)
+    }
+
+    /// FN-62: Finder 별칭 만들기 ("이름 별칭")
+    static func makeAliases(_ urls: [URL], window: NSWindow?) -> [URL] {
+        var created: [URL] = []
+        var errors: [String] = []
+        for url in urls {
+            let target = uniqueURL(for: url.deletingLastPathComponent()
+                .appendingPathComponent(url.lastPathComponent + L(" 별칭")))
+            do {
+                let data = try url.bookmarkData(options: .suitableForBookmarkFile,
+                                                includingResourceValuesForKeys: nil, relativeTo: nil)
+                try URL.writeBookmarkData(data, to: target)
+                created.append(target)
+            } catch {
+                errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        finishCreate(created, name: L("별칭 만들기"), errors: errors, window: window)
+        return created
+    }
+
+    /// FN-62: 심볼릭 링크 만들기 ("이름 링크")
+    static func makeSymlinks(_ urls: [URL], window: NSWindow?) -> [URL] {
+        var created: [URL] = []
+        var errors: [String] = []
+        for url in urls {
+            let target = uniqueURL(for: url.deletingLastPathComponent()
+                .appendingPathComponent(url.lastPathComponent + L(" 링크")))
+            do {
+                try FileManager.default.createSymbolicLink(at: target, withDestinationURL: url)
+                created.append(target)
+            } catch {
+                errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        finishCreate(created, name: L("심볼릭 링크 만들기"), errors: errors, window: window)
+        return created
+    }
+
+    private static func finishCreate(_ created: [URL], name: String, errors: [String], window: NSWindow?) {
+        if !created.isEmpty {
+            FileUndo.shared.registerCreate(created, name: name)
+            AppLog.write("\(name): \(created.map(\.path).joined(separator: ", "))")
+        }
+        if !errors.isEmpty {
+            showErrors(title: LF("%@에 실패한 항목이 있습니다", "\(name)"), errors, window: window)
+        }
+    }
+
+    /// "이름 사본.확장자", 겹치면 "이름 사본 2.확장자"
+    nonisolated static func duplicateURL(for url: URL) -> URL {
+        let dir = url.deletingLastPathComponent()
+        let ext = url.pathExtension
+        let base = url.deletingPathExtension().lastPathComponent
+        let first = dir.appendingPathComponent(ext.isEmpty ? LF("%@ 사본", "\(base)") : LF("%@ 사본.%@", "\(base)", "\(ext)"))
+        return uniqueURL(for: first)
+    }
+
+    // MARK: - 실행 (백그라운드)
+
+    private static func run(_ steps: [Step], mode: TransferMode, title: String, undoName: String,
+                            window: NSWindow?, completion: @escaping @MainActor () -> Void) {
+        let job = TransferJob(title: title, itemCount: steps.count)
         let counter = job.counter
-        TransferCenter.shared.start(job, near: window)
+        TransferCenter.shared.enqueue(job, near: window)
+        let destinationDir = steps[0].destination.deletingLastPathComponent()
+        AppLog.write(LF("%@ 시작: %@개 → %@", "\(title)", "\(steps.count)", "\(destinationDir.path)"))
 
         Task.detached(priority: .userInitiated) {
-            // 전체 크기를 먼저 계산 (같은 볼륨 안의 이동은 즉시 끝나므로 계산하지 않는다)
+            // FN-22: 동시 작업 수 제한
+            await TransferCenter.acquireSlot(for: job)
+
+            // 전체 크기와 가장 큰 파일 (같은 볼륨 안의 이동은 즉시 끝나므로 계산하지 않는다)
             var sizes: [Int64] = []
+            var largest: [Int64] = []
             for step in steps {
-                let instant = mode == .move && step.source.isOnSameVolume(as: step.destination.deletingLastPathComponent())
-                sizes.append(instant ? 0 : CopyEngine.size(of: step.source))
                 if counter.isCancelled { break }
+                let instant = mode == .move && step.source.isOnSameVolume(as: step.destination.deletingLastPathComponent())
+                let m = instant ? (total: Int64(0), largest: Int64(0)) : CopyEngine.measure(step.source)
+                sizes.append(m.total)
+                largest.append(m.largest)
             }
-            counter.setTotal(sizes.reduce(0, +))
+            let totalBytes = sizes.reduce(0, +)
+            counter.setTotal(totalBytes)
+
+            // FN-16: 공간이 모자라면 시작하지 않는다
+            if !counter.isCancelled, let shortage = spaceShortage(needed: totalBytes, at: destinationDir) {
+                AppLog.write(LF("%@ 중단: %@", "\(title)", "\(shortage)"))
+                await MainActor.run {
+                    TransferCenter.shared.finish(job)
+                    showError(shortage, window: window)
+                }
+                return
+            }
+            let fileSizeLimit = maxFileSize(at: destinationDir)
 
             var errors: [String] = []
+            var undoPairs: [(source: URL, destination: URL)] = []
             var cancelled = false
             for (index, step) in steps.enumerated() {
+                counter.waitIfPaused()
                 if counter.isCancelled { cancelled = true; break }
                 counter.beginItem(index: index, name: step.source.lastPathComponent)
                 let baseline = counter.completed
+
+                // FN-16: FAT32처럼 큰 파일을 담을 수 없는 볼륨
+                if let fileSizeLimit, index < largest.count, largest[index] > fileSizeLimit {
+                    errors.append(LF("%@: 대상 볼륨은 %@보다 큰 파일을 저장할 수 없습니다 (FAT32 등).", "\(step.source.lastPathComponent)", "\(Formatters.bytes(fileSizeLimit))"))
+                    continue
+                }
                 do {
-                    try perform(step, mode: mode, counter: counter)
+                    let final = try perform(step, mode: mode, counter: counter)
                     counter.finishItem(baseline: baseline, itemBytes: index < sizes.count ? sizes[index] : 0)
+                    // 대치·병합은 원래 상태로 되돌릴 수 없으므로 실행 취소 목록에 넣지 않는다
+                    if let final, step.choice != .replace, step.choice != .merge {
+                        undoPairs.append((step.source, final))
+                    }
                 } catch let error as CocoaError where error.code == .userCancelled {
                     cancelled = true
                     break
@@ -98,30 +212,56 @@ enum FileOperations {
             }
             let failures = errors
             let wasCancelled = cancelled
+            let pairs = undoPairs
+            AppLog.write(LF("%@ 끝: 성공 %@개, 실패 %@개%@", "\(title)", "\(pairs.count)", "\(failures.count)", "\(wasCancelled ? L(", 취소됨") : "")")
+                         + (failures.isEmpty ? "" : " — " + failures.joined(separator: " / ")))
             await MainActor.run {
                 TransferCenter.shared.finish(job)
+                if !pairs.isEmpty {
+                    FileUndo.shared.registerTransfer(pairs, mode: mode, name: undoName)
+                }
                 completion()
                 if !failures.isEmpty {
-                    showErrors(title: "일부 항목을 처리하지 못했습니다", failures, window: window)
+                    showErrors(title: L("일부 항목을 처리하지 못했습니다"), failures, window: window)
                 } else if wasCancelled {
-                    showError("\(mode == .copy ? "복사를" : "이동을") 취소했습니다. 끝나지 않은 항목은 원래 자리에 그대로 있습니다.", window: window)
+                    let object = title == L("이동") ? L("이동을") : LF("%@를", "\(title)")   // 복사를, 복제를, 이동을
+                    showError(LF("%@ 취소했습니다. 끝나지 않은 항목은 원래 자리에 그대로 있습니다.", "\(object)"), window: window)
                 }
             }
         }
     }
 
-    nonisolated private static func perform(_ step: Step, mode: TransferMode, counter: ProgressCounter) throws {
+    /// 필요한 공간이 남은 공간보다 크면 안내 문구를 돌려준다.
+    nonisolated private static func spaceShortage(needed: Int64, at directory: URL) -> String? {
+        guard needed > 0 else { return nil }
+        let v = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                        .volumeAvailableCapacityKey])
+        guard let available = v?.volumeAvailableCapacityForImportantUsage
+                ?? v?.volumeAvailableCapacity.map(Int64.init) else { return nil }
+        guard needed > available else { return nil }
+        return LF("대상 볼륨에 공간이 부족합니다. 필요한 공간 %@, 남은 공간 %@.", "\(Formatters.bytes(needed))", "\(Formatters.bytes(available))")
+    }
+
+    /// 볼륨이 담을 수 있는 파일 하나의 최대 크기 (제한이 없거나 알 수 없으면 nil)
+    nonisolated private static func maxFileSize(at directory: URL) -> Int64? {
+        guard let max = (try? directory.resourceValues(forKeys: [.volumeMaximumFileSizeKey]))?.volumeMaximumFileSize,
+              max > 0, Int64(max) < Int64(1) << 50 else { return nil }
+        return Int64(max)
+    }
+
+    /// 항목 하나를 처리하고, 결과가 놓인 위치를 돌려준다 (건너뛰면 nil).
+    nonisolated private static func perform(_ step: Step, mode: TransferMode, counter: ProgressCounter) throws -> URL? {
         let fm = FileManager.default
-        let target: URL
         switch step.choice {
         case .skip:
-            return
+            return nil
         case .keepBoth:
-            target = uniqueURL(for: step.destination)
+            let target = uniqueURL(for: step.destination)
+            try transferItem(step.source, to: target, mode: mode, counter: counter)
+            return target
         case .replace:
             // NF-11: 임시 이름으로 완성한 뒤 교체
-            let temp = step.destination.deletingLastPathComponent()
-                .appendingPathComponent(".\(step.destination.lastPathComponent).mym-\(UUID().uuidString)")
+            let temp = temporaryURL(beside: step.destination)
             try transferItem(step.source, to: temp, mode: mode, counter: counter)
             do {
                 _ = try fm.replaceItemAt(step.destination, withItemAt: temp)
@@ -129,11 +269,56 @@ enum FileOperations {
                 if mode == .copy { try? fm.removeItem(at: temp) }
                 throw error
             }
-            return
+            return step.destination
+        case .merge:
+            try merge(step.source, into: step.destination, mode: mode, counter: counter)
+            return step.destination
         case nil:
-            target = step.destination
+            try transferItem(step.source, to: step.destination, mode: mode, counter: counter)
+            return step.destination
         }
-        try transferItem(step.source, to: target, mode: mode, counter: counter)
+    }
+
+    /// FN-13: 폴더 병합. 대상에 없는 항목은 그대로 넣고, 같은 이름의 폴더는 안으로 들어가 다시 병합한다.
+    /// 같은 이름의 파일은 수정일이 더 최근인 쪽을 남긴다 (Finder의 병합과 같은 규칙).
+    nonisolated private static func merge(_ source: URL, into destination: URL, mode: TransferMode,
+                                          counter: ProgressCounter) throws {
+        let fm = FileManager.default
+        let children = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys:
+            [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey], options: [])
+        for child in children {
+            counter.waitIfPaused()
+            if counter.isCancelled { throw CocoaError(.userCancelled) }
+            let target = destination.appendingPathComponent(child.lastPathComponent)
+
+            if !fm.fileExists(atPath: target.path) && !isBrokenSymlink(target) {
+                try transferItem(child, to: target, mode: mode, counter: counter)
+                continue
+            }
+            if isRealDirectory(child) && isRealDirectory(target) {
+                try merge(child, into: target, mode: mode, counter: counter)
+                continue
+            }
+            let sourceDate = modificationDate(child)
+            let targetDate = modificationDate(target)
+            if sourceDate > targetDate {
+                let temp = temporaryURL(beside: target)
+                try transferItem(child, to: temp, mode: mode, counter: counter)
+                _ = try fm.replaceItemAt(target, withItemAt: temp)
+            }
+            // 대상 쪽이 더 최근이면 그대로 둔다 (이동이면 원본도 그 자리에 남는다)
+        }
+        if mode == .move, (try? fm.contentsOfDirectory(atPath: source.path))?.isEmpty == true {
+            try? fm.removeItem(at: source)   // 다 옮겨서 빈 폴더만 남았으면 지운다
+        }
+    }
+
+    nonisolated private static func modificationDate(_ url: URL) -> Date {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+    }
+
+    nonisolated private static func temporaryURL(beside url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).mym-\(UUID().uuidString)")
     }
 
     /// 복사는 copyfile로 진행률을 보고한다. 이동은 같은 볼륨이면 이름만 바꾸고(즉시),
@@ -174,34 +359,39 @@ enum FileOperations {
             && !FileManager.default.fileExists(atPath: url.path)
     }
 
-    private static func isDirectory(_ url: URL) -> Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    /// 심볼릭 링크가 아닌 진짜 폴더인가
+    nonisolated private static func isRealDirectory(_ url: URL) -> Bool {
+        let v = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        return v?.isDirectory == true && v?.isSymbolicLink != true
     }
 
-    // FN-13: 이름 충돌 시 선택지
-    private static func askConflict(name: String, isFolder: Bool, moreToCome: Bool) -> (choice: ConflictChoice, applyToAll: Bool)? {
+    // FN-13: 이름 충돌 시 선택지 (폴더끼리면 "병합"도)
+    private static func askConflict(name: String, bothFolders: Bool,
+                                    moreToCome: Bool) -> (choice: ConflictChoice, applyToAll: Bool)? {
         let alert = NSAlert()
-        alert.messageText = "\"\(name)\" 항목이 이미 있습니다"
-        alert.informativeText = isFolder
-            ? "대치하면 기존 폴더와 그 안의 내용이 모두 바뀝니다. (폴더 병합은 다음 버전에서 지원)"
-            : "대치하면 기존 파일을 덮어씁니다."
-        alert.addButton(withTitle: "대치")
-        alert.addButton(withTitle: "둘 다 유지")
-        alert.addButton(withTitle: "건너뛰기")
-        alert.addButton(withTitle: "모두 취소")
+        alert.messageText = LF("\"%@\" 항목이 이미 있습니다", "\(name)")
+        var choices: [ConflictChoice] = []
+        if bothFolders {
+            alert.informativeText = L("병합하면 두 폴더의 내용을 합칩니다. 이름이 같은 파일은 수정일이 더 최근인 쪽을 남깁니다.\n대치하면 기존 폴더와 그 안의 내용이 모두 바뀝니다.")
+            alert.addButton(withTitle: L("병합"))
+            choices.append(.merge)
+        } else {
+            alert.informativeText = L("대치하면 기존 파일을 덮어씁니다.")
+        }
+        alert.addButton(withTitle: L("대치"))
+        alert.addButton(withTitle: L("둘 다 유지"))
+        alert.addButton(withTitle: L("건너뛰기"))
+        alert.addButton(withTitle: L("모두 취소"))
+        choices += [.replace, .keepBoth, .skip]
         if moreToCome {
             alert.showsSuppressionButton = true
-            alert.suppressionButton?.title = "나머지 항목에 모두 적용"
+            alert.suppressionButton?.title = bothFolders ? L("나머지 폴더에 모두 적용") : L("나머지 항목에 모두 적용")
         }
         let response = alert.runModal()
         let all = alert.suppressionButton?.state == .on
-        switch response {
-        case .alertFirstButtonReturn: return (.replace, all)
-        case .alertSecondButtonReturn: return (.keepBoth, all)
-        case .alertThirdButtonReturn: return (.skip, all)
-        default: return nil
-        }
+        let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        guard index >= 0, index < choices.count else { return nil }   // 모두 취소
+        return (choices[index], all)
     }
 
     // MARK: - 삭제 (FN-30 ~ FN-32)
@@ -209,19 +399,26 @@ enum FileOperations {
     static func trash(_ urls: [URL], window: NSWindow?, completion: @escaping @MainActor () -> Void) {
         var notTrashed: [URL] = []
         var firstReason: String?
+        var pairs: [(original: URL, trashed: URL)] = []
         for url in urls {
             do {
-                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                var resulting: NSURL?
+                try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+                if let trashed = resulting as URL? { pairs.append((url, trashed)) }
             } catch {
                 notTrashed.append(url)
                 if firstReason == nil { firstReason = error.localizedDescription }
             }
         }
+        if !pairs.isEmpty {
+            FileUndo.shared.registerTrash(pairs)   // FN-33: ⌘Z로 되돌릴 수 있다
+            AppLog.write(LF("휴지통으로 이동: %@", "\(pairs.map(\.original.path).joined(separator: ", "))"))
+        }
         completion()
         if !notTrashed.isEmpty {
             // FN-32: 휴지통을 쓸 수 없는 위치(일부 네트워크·외장 볼륨 등)는 영구 삭제 여부를 묻는다
             confirmPermanentDelete(notTrashed,
-                                   reason: "휴지통으로 옮길 수 없습니다. (\(firstReason ?? "알 수 없는 이유"))",
+                                   reason: LF("휴지통으로 옮길 수 없습니다. (%@)", "\(firstReason ?? L("알 수 없는 이유"))"),
                                    window: window,
                                    completion: completion)
         }
@@ -236,26 +433,32 @@ enum FileOperations {
                                                completion: @escaping @MainActor () -> Void) {
         guard !urls.isEmpty else { return }
         let names = urls.prefix(5).map { "• \($0.lastPathComponent)" }.joined(separator: "\n")
-        let more = urls.count > 5 ? "\n외 \(urls.count - 5)개" : ""
+        let more = urls.count > 5 ? LF("\n외 %@개", "\(urls.count - 5)") : ""
         let alert = NSAlert()
         alert.alertStyle = .critical
-        alert.messageText = "\(urls.count)개 항목을 영구 삭제할까요?"
-        alert.informativeText = [reason, "이 작업은 되돌릴 수 없습니다.", names + more]
+        alert.messageText = LF("%@개 항목을 영구 삭제할까요?", "\(urls.count)")
+        alert.informativeText = [reason, L("이 작업은 되돌릴 수 없습니다."), names + more]
             .compactMap { $0 }
             .joined(separator: "\n\n")
-        alert.addButton(withTitle: "영구 삭제")
-        alert.addButton(withTitle: "취소")
+        alert.addButton(withTitle: L("영구 삭제"))
+        alert.addButton(withTitle: L("취소"))
         alert.buttons.first?.hasDestructiveAction = true
 
         let run = {
             var errors: [String] = []
+            var removed: [String] = []
             for url in urls {
-                do { try FileManager.default.removeItem(at: url) }
-                catch { errors.append("\(url.lastPathComponent): \(error.localizedDescription)") }
+                do {
+                    try FileManager.default.removeItem(at: url)
+                    removed.append(url.path)
+                } catch {
+                    errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                }
             }
+            if !removed.isEmpty { AppLog.write(LF("영구 삭제: %@", "\(removed.joined(separator: ", "))")) }
             completion()
             if !errors.isEmpty {
-                showErrors(title: "삭제하지 못한 항목이 있습니다", errors, window: window)
+                showErrors(title: L("삭제하지 못한 항목이 있습니다"), errors, window: window)
             }
         }
 
@@ -284,7 +487,7 @@ enum FileOperations {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = lines.prefix(10).joined(separator: "\n")
-            + (lines.count > 10 ? "\n외 \(lines.count - 10)건" : "")
+            + (lines.count > 10 ? LF("\n외 %@건", "\(lines.count - 10)") : "")
         if let window {
             alert.beginSheetModal(for: window)
         } else {
@@ -337,7 +540,7 @@ enum OpenWith {
             guard let error else { return }
             let message = error.localizedDescription
             Task { @MainActor in
-                FileOperations.showError("앱으로 열 수 없습니다: \(message)", window: NSApp.keyWindow)
+                FileOperations.showError(LF("앱으로 열 수 없습니다: %@", "\(message)"), window: NSApp.keyWindow)
             }
         }
     }
@@ -348,8 +551,8 @@ enum OpenWith {
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         panel.allowedContentTypes = [.application]
         panel.allowsMultipleSelection = false
-        panel.prompt = "열기"
-        panel.message = "파일을 열 앱을 선택하세요."
+        panel.prompt = L("열기")
+        panel.message = L("파일을 열 앱을 선택하세요.")
         let handler: (NSApplication.ModalResponse) -> Void = { response in
             if response == .OK, let app = panel.url {
                 open(urls, with: app)
