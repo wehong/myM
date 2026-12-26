@@ -3,6 +3,7 @@ import Quartz
 import ImageIO
 import UniformTypeIdentifiers
 import AVFoundation
+import CoreMedia
 
 /// 4열: Quick Look 미리보기 + 속성. UI-30 ~ UI-32, FN-50 ~ FN-55
 final class InspectorViewController: NSViewController, NSTextFieldDelegate {
@@ -18,6 +19,9 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
     private let titleLabel = NSTextField(wrappingLabelWithString: "")
     private let propertiesContainer = NSStackView()
     private var shownURL: URL?
+    /// 글자 크기를 바꾸면 지금 보이는 항목을 다시 그린다
+    private var shownURLs: [URL] = []
+    private var observingSettings = false
     private var folderSizeTask: Task<Void, Never>?
     private weak var folderSizeField: NSTextField?
     private weak var tagsField: NSTextField?
@@ -31,7 +35,7 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
         previewView.autostarts = false   // 소리·동영상은 사용자가 재생 버튼을 눌렀을 때만 재생
         previewView.shouldCloseWithWindow = true
 
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: AppSettings.rowSize.titleFontSize, weight: .semibold)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.maximumNumberOfLines = 3
         titleLabel.isSelectable = true
@@ -112,6 +116,13 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
     /// 선택이 바뀔 때마다 호출된다.
     func show(_ urls: [URL]) {
         guard isViewLoaded else { return }
+        shownURLs = urls
+        if !observingSettings {
+            observingSettings = true
+            NotificationCenter.default.addObserver(self, selector: #selector(viewSettingsChanged(_:)),
+                                                   name: AppSettings.viewSettingsChanged, object: nil)
+        }
+        titleLabel.font = .systemFont(ofSize: AppSettings.rowSize.titleFontSize, weight: .semibold)
         folderSizeTask?.cancel()
         folderSizeTask = nil
         mediaTask?.cancel()
@@ -193,13 +204,19 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
 
         // FN-52 크기. 폴더는 백그라운드에서 계산 (FN-54)
         if v?.isDirectory == true {
+            // OP-04: 전에 계산해 둔 값이 있으면 먼저 보여 준다
+            let cached = FolderSizeCache.shared.entry(for: url)
             if AppSettings.autoFolderSize {
-                let field = addRow(L("크기"), L("계산 중…"))
+                let field = addRow(L("크기"), cached.map {
+                    LF("%@ (지난 계산, 다시 계산 중…)", Self.folderSizeText($0.bytes, $0.files))
+                } ?? L("계산 중…"))
                 folderSizeField = field
                 startFolderSize(url)
             } else {
                 // 설정에서 자동 계산을 끄면 버튼을 눌렀을 때만 계산한다
-                let field = addRow(L("크기"), "--")
+                let field = addRow(L("크기"), cached.map {
+                    LF("%@ (%@ 계산)", Self.folderSizeText($0.bytes, $0.files), Formatters.dateString($0.measured))
+                } ?? "--")
                 folderSizeField = field
                 let button = NSButton(title: L("크기 계산"), target: self, action: #selector(calculateFolderSize(_:)))
                 button.controlSize = .small
@@ -244,9 +261,29 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
         if v?.isSymbolicLink == true,
            let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) {
             addRow(L("원본"), dest)
+        } else if (try? url.resourceValues(forKeys: [.isAliasFileKey]))?.isAliasFile == true, !cloudOnly {
+            // Finder 별칭: 가리키는 곳 (원본이 없어졌으면 그렇다고 표시)
+            if let target = try? URL(resolvingAliasFileAt: url, options: [.withoutUI, .withoutMounting]) {
+                addRow(L("원본"), target.path)
+            } else {
+                addRow(L("원본"), L("찾을 수 없음"))
+            }
         }
-        if let type = v?.contentType, type.conforms(to: .image), let size = Self.imagePixelSize(url) {
-            addRow(L("해상도"), LF("%@ × %@ 픽셀", "\(size.width)", "\(size.height)"))
+        if let type = v?.contentType, type.conforms(to: .image), !cloudOnly, let info = Self.imageInfo(url) {
+            addRow(L("해상도"), LF("%@ × %@ 픽셀", "\(info.width)", "\(info.height)"))
+            if let space = info.colorSpace { addRow(L("색 공간"), space) }
+        }
+        // 앱: 버전 (빌드 번호)
+        if v?.isPackage == true, url.pathExtension.lowercased() == "app",
+           let info = Bundle(url: url)?.infoDictionary {
+            let short = info["CFBundleShortVersionString"] as? String
+            let build = info["CFBundleVersion"] as? String
+            switch (short, build) {
+            case let (s?, b?) where s != b: addRow(L("버전"), "\(s) (\(b))")
+            case let (s?, _): addRow(L("버전"), s)
+            case (nil, let b?): addRow(L("버전"), b)
+            default: break
+            }
         }
         // FN-53: 소리·동영상의 길이와 화면 크기 (iCloud에만 있는 파일은 건너뛴다)
         if let type = v?.contentType, !cloudOnly, type.conforms(to: .audiovisualContent) {
@@ -262,6 +299,16 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
                 if self?.shownURL == url { field?.stringValue = "--" }
                 return
             }
+            // 코덱: 트랙마다 형식 설명의 FourCC를 읽는다 (영상 먼저, 그다음 소리)
+            var codecs: [String] = []
+            for mediaType in [AVMediaType.video, .audio] {
+                for track in (try? await asset.loadTracks(withMediaType: mediaType)) ?? [] {
+                    for description in (try? await track.load(.formatDescriptions)) ?? [] {
+                        let name = Self.codecName(CMFormatDescriptionGetMediaSubType(description))
+                        if !codecs.contains(name) { codecs.append(name) }
+                    }
+                }
+            }
             var dimensions: CGSize?
             if let track = try? await asset.loadTracks(withMediaType: .video).first,
                let loaded = try? await track.load(.naturalSize, .preferredTransform) {
@@ -273,7 +320,25 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
             if let d = dimensions {
                 self.addRow(L("화면 크기"), LF("%@ × %@ 픽셀", "\(Int(d.width))", "\(Int(d.height))"))
             }
+            if !codecs.isEmpty {
+                self.addRow(L("코덱"), codecs.joined(separator: ", "))
+            }
         }
+    }
+
+    /// FourCC를 사람이 읽는 코덱 이름으로. 모르는 것은 FourCC 그대로.
+    private static func codecName(_ code: FourCharCode) -> String {
+        let bytes = [24, 16, 8, 0].map { UInt8((code >> $0) & 0xFF) }
+        let fourCC = String(bytes: bytes, encoding: .macOSRoman)?.trimmingCharacters(in: .whitespaces) ?? "\(code)"
+        let known: [String: String] = [
+            "avc1": "H.264", "avc3": "H.264", "hvc1": "HEVC", "hev1": "HEVC", "dvh1": "HEVC (Dolby Vision)",
+            "av01": "AV1", "vp09": "VP9", "mp4v": "MPEG-4", "jpeg": "Motion JPEG",
+            "apcn": "ProRes 422", "apcs": "ProRes 422 LT", "apco": "ProRes 422 Proxy", "apch": "ProRes 422 HQ",
+            "ap4h": "ProRes 4444", "ap4x": "ProRes 4444 XQ",
+            "aac": "AAC", "mp4a": "AAC", ".mp3": "MP3", "alac": "Apple Lossless", "lpcm": "PCM",
+            "ac-3": "AC-3", "ec-3": "E-AC-3", "opus": "Opus", "fLaC": "FLAC", "ima4": "IMA ADPCM",
+        ]
+        return known[fourCC] ?? fourCC
     }
 
     @objc private func calculateFolderSize(_ sender: NSButton) {
@@ -311,22 +376,27 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
                 onChanged?()
             } catch {
                 field.stringValue = current.joined(separator: ", ")
-                FileOperations.showError(LF("태그를 바꿀 수 없습니다: %@", "\(error.localizedDescription)"), window: view.window)
+                FileOperations.showError(LF("태그를 바꿀 수 없습니다: %@", "\(FileErrorAdvice.describe(error))"), window: view.window)
             }
         }
     }
 
-    private static func imagePixelSize(_ url: URL) -> (width: Int, height: Int)? {
+    /// 이미지의 픽셀 크기와 색 공간 ("RGB · Display P3"처럼 색 모델과 ICC 프로파일 이름)
+    private static func imageInfo(_ url: URL) -> (width: Int, height: Int, colorSpace: String?)? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int,
               let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
-        return (w, h)
+        let model = props[kCGImagePropertyColorModel] as? String
+        let profile = props[kCGImagePropertyProfileName] as? String
+        let space = [model, profile].compactMap { $0 }.joined(separator: " · ")
+        return (w, h, space.isEmpty ? nil : space)
     }
 
     private func startFolderSize(_ url: URL) {
         folderSizeTask = Task.detached(priority: .utility) { [weak self] in
             guard let result = Self.measureFolder(url) else { return }   // nil = 취소됨
+            FolderSizeCache.shared.store(bytes: result.bytes, files: result.files, for: url)
             await self?.showFolderSize(result, for: url)
         }
     }
@@ -334,7 +404,11 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
     /// 백그라운드에서 계산한 폴더 크기를 화면에 반영한다 (그 사이 선택이 바뀌었으면 버린다).
     private func showFolderSize(_ result: (bytes: Int64, files: Int), for url: URL) {
         guard shownURL == url else { return }
-        folderSizeField?.stringValue = LF("%@, 파일 %@개", "\(Formatters.bytesDetailed(result.bytes))", "\(result.files)")
+        folderSizeField?.stringValue = Self.folderSizeText(result.bytes, result.files)
+    }
+
+    private static func folderSizeText(_ bytes: Int64, _ files: Int) -> String {
+        LF("%@, 파일 %@개", "\(Formatters.bytesDetailed(bytes))", "\(files)")
     }
 
     /// 폴더 안 파일 크기 합계. 작업이 취소되면 nil.
@@ -358,6 +432,25 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
 
     // MARK: - 속성 행
 
+    /// 정보 보기로 불렸을 때 테두리를 잠깐 강조색으로 칠했다가 지운다
+    func flash() {
+        guard isViewLoaded else { return }
+        view.wantsLayer = true
+        guard let layer = view.layer else { return }
+        layer.borderColor = NSColor.controlAccentColor.cgColor
+        let animation = CABasicAnimation(keyPath: "borderWidth")
+        animation.fromValue = 3
+        animation.toValue = 0
+        animation.duration = 0.9
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.borderWidth = 0
+        layer.add(animation, forKey: "flash")
+    }
+
+    @objc private func viewSettingsChanged(_ note: Notification) {
+        show(shownURLs)
+    }
+
     private func clearProperties() {
         for view in propertiesContainer.arrangedSubviews {
             propertiesContainer.removeArrangedSubview(view)
@@ -370,11 +463,11 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
     @discardableResult
     private func addRow(_ label: String, _ value: String) -> NSTextField {
         let name = NSTextField(labelWithString: label)
-        name.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        name.font = .systemFont(ofSize: AppSettings.rowSize.smallFontSize)
         name.textColor = .secondaryLabelColor
 
         let valueField = NSTextField(wrappingLabelWithString: value)
-        valueField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        valueField.font = .systemFont(ofSize: AppSettings.rowSize.smallFontSize)
         valueField.isSelectable = true
 
         let stack = NSStackView(views: [name, valueField])

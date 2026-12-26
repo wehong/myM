@@ -44,6 +44,8 @@ final class SettingsViewController: NSViewController {
     private let confirmTransfersCheckbox = NSButton(checkboxWithTitle: L("복사(F5)·이동(F6) 전에 확인"), target: nil, action: nil)
     private let concurrencyPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private var clearRecentsButton: NSButton!
+    private let cacheLimitPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let cacheUsageLabel = NSTextField(labelWithString: "")
     private let recordRecentsCheckbox = NSButton(checkboxWithTitle: L("최근 위치 기록"), target: nil, action: nil)
     private static let noteWidth: CGFloat = 430
 
@@ -109,6 +111,7 @@ final class SettingsViewController: NSViewController {
         rowSizePopup.action = #selector(rowSizeChanged(_:))
         autoFolderSizeCheckbox.target = self
         autoFolderSizeCheckbox.action = #selector(autoFolderSizeChanged(_:))
+        let textSizeNote = note(L("목록과 인스펙터의 글자, 아이콘, 행 높이가 함께 바뀝니다. 사이드바는 시스템 설정 > 화면 모드 > 사이드바 아이콘 크기를 따릅니다."))
         let folderSizeNote = note(L("끄면 폴더를 골랐을 때 \"크기 계산\" 버튼을 눌러야 계산합니다. 큰 폴더나 네트워크 드라이브에서 유용합니다."))
 
         // 파일 작업: 확인 시트, 동시 작업 수
@@ -124,6 +127,15 @@ final class SettingsViewController: NSViewController {
         let openLogButton = NSButton(title: L("로그 폴더 열기"), target: self, action: #selector(openLogFolder(_:)))
         let logNote = note(LF("파일 작업 기록은 %@에 날짜별로 남고, 30일이 지나면 지워집니다.", "\(AppLog.folderURL.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))"))
         clearRecentsButton = NSButton(title: L("최근 위치 목록 비우기"), target: self, action: #selector(clearRecents(_:)))
+        // 고급: 캐시 (OP-04)
+        cacheLimitPopup.addItems(withTitles: AppSettings.cacheLimitChoices.map { "\($0) MB" })
+        cacheLimitPopup.target = self
+        cacheLimitPopup.action = #selector(cacheLimitChanged(_:))
+        cacheUsageLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        cacheUsageLabel.textColor = .secondaryLabelColor
+        let clearCacheButton = NSButton(title: L("캐시 비우기"), target: self, action: #selector(clearCache(_:)))
+        let cacheNote = note(L("인스펙터에서 계산한 폴더 크기를 기억해 두었다가, 다음에 그 폴더를 고르면 바로 보여 줍니다. 비워도 파일에는 영향이 없습니다. 미리보기 썸네일은 macOS의 Quick Look이 따로 관리합니다."))
+
         recordRecentsCheckbox.target = self
         recordRecentsCheckbox.action = #selector(recordRecentsChanged(_:))
         let recentsNote = note(L("사이드바 맨 아래의 \"최근 위치\"에는 최근에 들어간 폴더 8개가 보입니다. 기록을 끄면 목록을 비우고 사이드바에서 숨깁니다. \"목록 비우기\"는 목록만 비우며, 폴더나 파일은 지우지 않습니다."))
@@ -138,7 +150,7 @@ final class SettingsViewController: NSViewController {
         let display = page([
             header(L("목록")), showHiddenCheckbox, hiddenNote, foldersFirstCheckbox,
             labeled(L("날짜 형식:"), datePopup),
-            labeled(L("행 높이:"), rowSizePopup),
+            labeled(L("글자 크기:"), rowSizePopup), textSizeNote,
             spacer(),
             header(L("인스펙터")), autoFolderSizeCheckbox, folderSizeNote,
             spacer(),
@@ -156,6 +168,8 @@ final class SettingsViewController: NSViewController {
             header(L("작업 로그")), openLogButton, logNote,
             spacer(),
             header(L("최근 위치")), recordRecentsCheckbox, clearRecentsButton, recentsNote,
+            spacer(),
+            header(L("캐시")), labeled(L("최대 크기:"), cacheLimitPopup), cacheUsageLabel, clearCacheButton, cacheNote,
         ])
 
         let tabView = NSTabView()
@@ -176,11 +190,11 @@ final class SettingsViewController: NSViewController {
             tabView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
             tabView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
             root.widthAnchor.constraint(equalToConstant: 520),
-            root.heightAnchor.constraint(greaterThanOrEqualToConstant: 440),
+            root.heightAnchor.constraint(greaterThanOrEqualToConstant: 600),
             startFolderLabel.widthAnchor.constraint(equalToConstant: 220),
         ])
         for field in [resetNote, startNote, hiddenNote, terminalNote, appearanceNote, permissionLabel,
-                      folderSizeNote, confirmNote, concurrencyNote, logNote, recentsNote] {
+                      folderSizeNote, textSizeNote, cacheNote, confirmNote, concurrencyNote, logNote, recentsNote] {
             field.widthAnchor.constraint(equalToConstant: Self.noteWidth).isActive = true
         }
         view = root
@@ -261,6 +275,8 @@ final class SettingsViewController: NSViewController {
     override func viewWillAppear() {
         super.viewWillAppear()
         recentsChanged(nil)
+        cacheLimitPopup.selectItem(at: AppSettings.cacheLimitChoices.firstIndex(of: AppSettings.cacheLimitMB) ?? 1)
+        updateCacheUsage()
         updateStartLocationControls()
         updateTerminalControls()
         appearancePopup.selectItem(at: AppearanceMode.allCases.firstIndex(of: AppSettings.appearanceMode) ?? 0)
@@ -310,6 +326,24 @@ final class SettingsViewController: NSViewController {
         let folder = AppLog.folderURL
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         NSWorkspace.shared.open(folder)
+    }
+
+    @objc private func cacheLimitChanged(_ sender: NSPopUpButton) {
+        let choices = AppSettings.cacheLimitChoices
+        guard sender.indexOfSelectedItem >= 0, sender.indexOfSelectedItem < choices.count else { return }
+        AppSettings.cacheLimitMB = choices[sender.indexOfSelectedItem]
+        updateCacheUsage()
+    }
+
+    @objc private func clearCache(_ sender: Any?) {
+        FolderSizeCache.shared.clear()
+        AppLog.write(L("캐시 비움"))
+        updateCacheUsage()
+    }
+
+    private func updateCacheUsage() {
+        let usage = FolderSizeCache.shared.usage
+        cacheUsageLabel.stringValue = LF("지금 %@ · 폴더 %@개", "\(Formatters.bytes(usage.bytes))", "\(usage.count)")
     }
 
     @objc private func recordRecentsChanged(_ sender: NSButton) {

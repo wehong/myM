@@ -100,7 +100,7 @@ enum FileOperations {
                 try URL.writeBookmarkData(data, to: target)
                 created.append(target)
             } catch {
-                errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                errors.append("\(url.lastPathComponent): \(FileErrorAdvice.describe(error))")
             }
         }
         finishCreate(created, name: L("별칭 만들기"), errors: errors, window: window)
@@ -118,7 +118,7 @@ enum FileOperations {
                 try FileManager.default.createSymbolicLink(at: target, withDestinationURL: url)
                 created.append(target)
             } catch {
-                errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                errors.append("\(url.lastPathComponent): \(FileErrorAdvice.describe(error))")
             }
         }
         finishCreate(created, name: L("심볼릭 링크 만들기"), errors: errors, window: window)
@@ -207,7 +207,7 @@ enum FileOperations {
                     cancelled = true
                     break
                 } catch {
-                    errors.append("\(step.source.lastPathComponent): \(error.localizedDescription)")
+                    errors.append("\(step.source.lastPathComponent): \(FileErrorAdvice.describe(error))")
                 }
             }
             let failures = errors
@@ -325,16 +325,28 @@ enum FileOperations {
     /// 다른 볼륨이면 복사가 끝까지 성공한 뒤에 원본을 지운다 (FN-14).
     nonisolated private static func transferItem(_ source: URL, to target: URL, mode: TransferMode,
                                                  counter: ProgressCounter) throws {
-        switch mode {
-        case .copy:
+        if mode == .move && source.isOnSameVolume(as: target.deletingLastPathComponent()) {
+            try FileManager.default.moveItem(at: source, to: target)   // 이름만 바뀌므로 즉시 끝난다
+            return
+        }
+        try copyRecorded(source, to: target, counter: counter)
+        if mode == .move {
+            try FileManager.default.removeItem(at: source)
+        }
+    }
+
+    /// NF-10: 복사하는 동안 대상 경로를 기록해 두고, 실패·취소되면 만들다 만 대상을 지운다.
+    /// 강제 종료되면 기록이 남아 다음 실행 때 알린다. 원본은 어느 경우에도 건드리지 않는다.
+    nonisolated private static func copyRecorded(_ source: URL, to target: URL, counter: ProgressCounter) throws {
+        let fm = FileManager.default
+        let existed = fm.fileExists(atPath: target.path) || isBrokenSymlink(target)
+        let mark = TransferJournal.begin(target)
+        defer { TransferJournal.end(mark) }
+        do {
             try CopyEngine.copy(from: source, to: target, counter: counter)
-        case .move:
-            if source.isOnSameVolume(as: target.deletingLastPathComponent()) {
-                try FileManager.default.moveItem(at: source, to: target)
-            } else {
-                try CopyEngine.copy(from: source, to: target, counter: counter)
-                try FileManager.default.removeItem(at: source)
-            }
+        } catch {
+            if !existed { try? fm.removeItem(at: target) }
+            throw error
         }
     }
 
@@ -354,7 +366,7 @@ enum FileOperations {
         return candidate
     }
 
-    nonisolated private static func isBrokenSymlink(_ url: URL) -> Bool {
+    nonisolated static func isBrokenSymlink(_ url: URL) -> Bool {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
             && !FileManager.default.fileExists(atPath: url.path)
     }
@@ -407,7 +419,7 @@ enum FileOperations {
                 if let trashed = resulting as URL? { pairs.append((url, trashed)) }
             } catch {
                 notTrashed.append(url)
-                if firstReason == nil { firstReason = error.localizedDescription }
+                if firstReason == nil { firstReason = FileErrorAdvice.describe(error) }
             }
         }
         if !pairs.isEmpty {
@@ -452,7 +464,7 @@ enum FileOperations {
                     try FileManager.default.removeItem(at: url)
                     removed.append(url.path)
                 } catch {
-                    errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                    errors.append("\(url.lastPathComponent): \(FileErrorAdvice.describe(error))")
                 }
             }
             if !removed.isEmpty { AppLog.write(LF("영구 삭제: %@", "\(removed.joined(separator: ", "))")) }
@@ -476,11 +488,7 @@ enum FileOperations {
     static func showError(_ message: String, window: NSWindow?) {
         let alert = NSAlert()
         alert.messageText = message
-        if let window {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
-        }
+        present(alert, window: window)
     }
 
     static func showErrors(title: String, _ lines: [String], window: NSWindow?) {
@@ -488,10 +496,26 @@ enum FileOperations {
         alert.messageText = title
         alert.informativeText = lines.prefix(10).joined(separator: "\n")
             + (lines.count > 10 ? LF("\n외 %@건", "\(lines.count - 10)") : "")
+        present(alert, window: window)
+    }
+
+    /// NF-21: 권한 문제가 전체 디스크 접근 권한 때문일 수 있으면 "시스템 설정 열기" 버튼을 함께 둔다
+    private static func present(_ alert: NSAlert, window: NSWindow?) {
+        let hint = FileErrorAdvice.fullDiskAccessHint
+        let offersSettings = alert.messageText.contains(hint) || alert.informativeText.contains(hint)
+        if offersSettings {
+            alert.addButton(withTitle: L("확인"))
+            alert.addButton(withTitle: L("시스템 설정 열기"))
+        }
+        let handle: (NSApplication.ModalResponse) -> Void = { response in
+            if offersSettings && response == .alertSecondButtonReturn {
+                Permissions.openFullDiskAccessSettings()
+            }
+        }
         if let window {
-            alert.beginSheetModal(for: window)
+            alert.beginSheetModal(for: window, completionHandler: handle)
         } else {
-            alert.runModal()
+            handle(alert.runModal())
         }
     }
 }
@@ -538,7 +562,7 @@ enum OpenWith {
     static func open(_ urls: [URL], with app: URL) {
         NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
             guard let error else { return }
-            let message = error.localizedDescription
+            let message = FileErrorAdvice.describe(error)
             Task { @MainActor in
                 FileOperations.showError(LF("앱으로 열 수 없습니다: %@", "\(message)"), window: NSApp.keyWindow)
             }

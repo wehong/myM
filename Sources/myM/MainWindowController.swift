@@ -9,6 +9,7 @@ protocol PaneHost: AnyObject {
     func otherPane(of pane: FilePaneViewController) -> FilePaneViewController
     func switchActivePane(from pane: FilePaneViewController)
     func refreshAllPanes()
+    func showInfo(for pane: FilePaneViewController)
 }
 
 enum PaneSide: String {
@@ -16,7 +17,7 @@ enum PaneSide: String {
     var defaultsKey: String { "pane.\(rawValue).path" }
 }
 
-final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, PaneHost {
+final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSSearchFieldDelegate, PaneHost {
     static let frameAutosaveName = "MainWindow"
     static let defaultContentSize = NSSize(width: 1280, height: 780)   // UI-06 기본 배치 기준
     static let minimumSize = NSSize(width: 1000, height: 600)          // UI-05
@@ -134,7 +135,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     private func updateWindowTitle() {
         window?.title = FileManager.default.displayName(atPath: activePane.currentURL.path)
-        window?.subtitle = activePane.currentURL.path
+        if let query = activePane.searchQuery {
+            window?.subtitle = LF("\"%@\" 검색 — %@", "\(query)", "\(activePane.currentURL.path)")
+        } else {
+            window?.subtitle = activePane.currentURL.path
+        }
     }
 
     // MARK: - 레이아웃 초기화 (설정 창)
@@ -210,7 +215,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             try NSWorkspace.shared.unmountAndEjectDevice(at: volume)
             AppLog.write(LF("볼륨 추출: %@", "\(volume.path)"))
         } catch {
-            FileOperations.showError(LF("\"%@\"을(를) 추출할 수 없습니다: %@", "\(name)", "\(error.localizedDescription)"), window: window)
+            FileOperations.showError(LF("\"%@\"을(를) 추출할 수 없습니다: %@", "\(name)", "\(FileErrorAdvice.describe(error))"), window: window)
         }
     }
 
@@ -246,6 +251,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         pane.setActive(true)
         inspector.show(pane.selectedURLs)
         updateWindowTitle()
+        syncSearchField()
     }
 
     func pane(_ pane: FilePaneViewController, selectionChanged urls: [URL]) {
@@ -255,7 +261,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func paneDidNavigate(_ pane: FilePaneViewController) {
-        if pane === activePane { updateWindowTitle() }
+        if pane === activePane {
+            updateWindowTitle()
+            syncSearchField()
+        }
+    }
+
+    /// 4.8 정보 보기 (⌘I): 인스펙터를 펼치고 잠깐 강조해 눈길을 끈다
+    func showInfo(for pane: FilePaneViewController) {
+        paneDidBecomeActive(pane)
+        splitController.revealInspector()
+        inspector.show(pane.selectedURLs)
+        inspector.flash()
     }
 
     func otherPane(of pane: FilePaneViewController) -> FilePaneViewController {
@@ -282,6 +299,75 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         static let trash = NSToolbarItem.Identifier("trash")
         static let hidden = NSToolbarItem.Identifier("hidden")
         static let progress = NSToolbarItem.Identifier("transferProgress")
+        static let search = NSToolbarItem.Identifier("search")
+    }
+
+    /// 검색 칸 (⌘F). 활성 페인의 폴더 아래 전체에서 이름으로 찾는다. Return으로 시작, 비우거나 Esc로 끝.
+    private lazy var searchItem: NSSearchToolbarItem = {
+        let item = NSSearchToolbarItem(itemIdentifier: ToolbarID.search)
+        item.label = L("검색")
+        item.paletteLabel = L("검색")
+        item.toolTip = L("이 폴더와 하위 폴더에서 이름으로 찾기 (⌘F)")
+        let field = item.searchField
+        field.placeholderString = L("이름으로 찾기")
+        field.sendsWholeSearchString = true      // Return을 눌러야 찾는다 (큰 폴더를 글자마다 훑지 않도록)
+        field.sendsSearchStringImmediately = false
+        field.target = self
+        field.action = #selector(searchFieldSubmitted(_:))
+        field.delegate = self
+        return item
+    }()
+
+    @objc private func searchFieldSubmitted(_ sender: NSSearchField) {
+        activePane.startSearch(sender.stringValue)
+        if !sender.stringValue.isEmpty { window?.makeFirstResponder(activePane.tableView) }
+    }
+
+    /// 검색 칸의 ⓧ 단추나 Esc로 비웠을 때
+    func searchFieldDidEndSearching(_ sender: NSSearchField) {
+        activePane.endSearch()
+    }
+
+    @objc func focusSearch(_ sender: Any?) {
+        searchItem.beginSearchInteraction()
+    }
+
+    /// 활성 페인이 바뀌거나 이동하면 검색 칸을 그 페인의 검색어로 맞춘다
+    private func syncSearchField() {
+        let text = activePane.searchQuery ?? ""
+        if searchItem.searchField.stringValue != text {
+            searchItem.searchField.stringValue = text
+        }
+    }
+
+    /// 숨김 파일 표시 단추: 켜져 있으면 눌린 모양 + 강조색 눈, 꺼져 있으면 빗금 친 눈
+    private lazy var hiddenToggle: NSButton = {
+        let button = NSButton(image: NSImage(systemSymbolName: "eye.slash", accessibilityDescription: nil)!,
+                              target: self, action: #selector(hiddenToggleClicked(_:)))
+        button.setButtonType(.pushOnPushOff)
+        button.bezelStyle = .toolbar
+        NotificationCenter.default.addObserver(self, selector: #selector(hiddenSettingChanged(_:)),
+                                               name: AppSettings.showHiddenFilesChanged, object: nil)
+        return button
+    }()
+
+    @objc private func hiddenToggleClicked(_ sender: NSButton) {
+        AppSettings.showHiddenFiles = sender.state == .on
+    }
+
+    @objc private func hiddenSettingChanged(_ note: Notification) {
+        updateHiddenToggle()
+    }
+
+    private func updateHiddenToggle() {
+        let on = AppSettings.showHiddenFiles
+        let title = on ? L("숨김 파일 보는 중 (누르면 숨기기, ⇧⌘.)") : L("숨김 파일 숨기는 중 (누르면 보이기, ⇧⌘.)")
+        hiddenToggle.state = on ? .on : .off
+        hiddenToggle.image = NSImage(systemSymbolName: on ? "eye.fill" : "eye.slash",
+                                     accessibilityDescription: title)
+        hiddenToggle.contentTintColor = on ? .controlAccentColor : nil
+        hiddenToggle.toolTip = title
+        hiddenToggle.setAccessibilityLabel(title)
     }
 
     /// UI-42: 진행 중인 작업이 있을 때만 보이는 진행 막대
@@ -299,7 +385,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [.toggleSidebar, ToolbarID.back, ToolbarID.forward, .flexibleSpace,
          ToolbarID.newFolder, ToolbarID.copy, ToolbarID.move, ToolbarID.trash, ToolbarID.hidden,
-         .flexibleSpace, ToolbarID.progress, .toggleInspector]
+         .flexibleSpace, ToolbarID.progress, ToolbarID.search, .toggleInspector]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -321,6 +407,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             return item
         }
         switch itemIdentifier {
+        case ToolbarID.search:
+            return searchItem
         case ToolbarID.progress:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = L("작업")
@@ -341,7 +429,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         case ToolbarID.trash:
             return make(L("휴지통으로 이동"), "trash", #selector(FilePaneViewController.moveToTrash(_:)))
         case ToolbarID.hidden:
-            return make(L("숨김 파일 표시"), "eye", #selector(FilePaneViewController.toggleHiddenFiles(_:)))
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = L("숨김 파일")
+            item.paletteLabel = L("숨김 파일 표시")
+            item.view = hiddenToggle
+            updateHiddenToggle()
+            return item
         default:
             return nil   // .toggleSidebar, .toggleInspector 등 시스템 항목
         }
@@ -405,6 +498,13 @@ final class MainSplitViewController: NSSplitViewController {
         addSplitViewItem(inspectorItem)
 
         splitView.autosaveName = Self.autosaveName   // UI-03 열 폭 유지
+    }
+
+    /// 인스펙터가 접혀 있으면 펼친다
+    func revealInspector() {
+        if let item = splitViewItems.last, item.isCollapsed {
+            item.animator().isCollapsed = false
+        }
     }
 
     func showAllColumns() {

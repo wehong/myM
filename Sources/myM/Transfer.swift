@@ -176,6 +176,8 @@ final class TransferJob {
     /// 동시 작업 수 제한 때문에 차례를 기다리는 중 (FN-22)
     fileprivate(set) var isWaiting = true
     fileprivate var hasSlot = false
+    /// 진행률을 알 수 없는 작업(압축·풀기)이 보여 줄 문구. 있으면 막대가 계속 움직인다.
+    var activityText: String?
 
     init(title: String, itemCount: Int) {
         self.title = title
@@ -489,6 +491,17 @@ final class TransferRowView: NSView {
             bar.isIndeterminate = true
             bar.startAnimation(nil)
             detailLabel.stringValue = L("크기를 계산하는 중…")
+            return
+        }
+        if let activity = job.activityText {
+            bar.isIndeterminate = true
+            if s.paused {
+                bar.stopAnimation(nil)
+                detailLabel.stringValue = activity + L(" · 일시정지됨")
+            } else {
+                bar.startAnimation(nil)
+                detailLabel.stringValue = activity
+            }
             return
         }
         bar.stopAnimation(nil)

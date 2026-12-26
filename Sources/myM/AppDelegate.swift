@@ -18,6 +18,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate()
 
         showFullDiskAccessNoticeIfNeeded()
+        // 4.8 서비스 ▸: 목록에서 고른 파일을 서비스에 넘길 수 있다고 알린다
+        NSApp.registerServicesMenuSendTypes([.fileURL, .URL, .string], returnTypes: [])
+        // NF-10: 지난번에 복사 도중 강제 종료됐으면 완성되지 않은 항목을 알린다
+        Task { @MainActor in TransferJournal.reportLeftovers() }
+    }
+
+    /// OP-11: 앱 정보 창에 라이선스를 표시한다. 전체 문구는 앱 번들의 Contents/Resources/LICENSE에도 있다.
+    @objc func showAboutPanel(_ sender: Any?) {
+        let text = L("MIT 라이선스 · Copyright © 2026 wehong") + "\n\n"
+            + L("외부 라이브러리를 쓰지 않습니다. Apple 시스템 프레임워크(AppKit, Quartz, AVFoundation, NetFS)만 사용합니다.") + "\n\n"
+            + L("라이선스 전문은 앱 번들 안의 Contents/Resources/LICENSE 파일에 있습니다.")
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        let credits = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: style,
+        ])
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+        NSApp.activate()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

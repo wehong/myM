@@ -75,7 +75,7 @@ final class FileUndo: NSObject {
                 try FileManager.default.moveItem(at: move.from, to: move.to)
                 done.append(move)
             } catch {
-                errors.append("\(move.from.lastPathComponent): \(error.localizedDescription)")
+                errors.append("\(move.from.lastPathComponent): \(FileErrorAdvice.describe(error))")
             }
         }
         let inverse = done.map { (from: $0.to, to: $0.from) }
@@ -97,7 +97,7 @@ final class FileUndo: NSObject {
                 try FileManager.default.moveItem(at: pair.trashed, to: pair.original)
                 restored.append(pair.original)
             } catch {
-                errors.append("\(pair.original.lastPathComponent): \(error.localizedDescription)")
+                errors.append("\(pair.original.lastPathComponent): \(FileErrorAdvice.describe(error))")
             }
         }
         manager.registerUndo(withTarget: self) { target in
@@ -116,7 +116,7 @@ final class FileUndo: NSObject {
                 try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
                 if let trashed = resulting as URL? { pairs.append((url, trashed)) }
             } catch {
-                errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                errors.append("\(url.lastPathComponent): \(FileErrorAdvice.describe(error))")
             }
         }
         manager.registerUndo(withTarget: self) { target in

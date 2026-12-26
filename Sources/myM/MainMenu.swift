@@ -20,7 +20,7 @@ enum MainMenu {
 
     private static func appMenu(_ delegate: AppDelegate) -> NSMenu {
         let m = NSMenu(title: "myM")
-        m.addItem(item(L("myM에 관하여"), #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
+        m.addItem(item(L("myM에 관하여"), #selector(AppDelegate.showAboutPanel(_:))))
         m.addItem(.separator())
         let settings = item(L("설정…"), #selector(AppDelegate.showSettings(_:)), ",")
         settings.target = delegate
@@ -57,6 +57,11 @@ enum MainMenu {
         m.addItem(item(L("심볼릭 링크 만들기"), #selector(FilePaneViewController.makeSymlink(_:))))
         m.addItem(item(L("패키지 내용 보기"), #selector(FilePaneViewController.showPackageContents(_:))))
         m.addItem(item(L("훑어보기"), #selector(FilePaneViewController.quickLookSelection(_:)), "y"))
+        m.addItem(item(L("정보 보기"), #selector(FilePaneViewController.showInfo(_:)), "i"))
+        m.addItem(.separator())
+        m.addItem(item(L("압축"), #selector(FilePaneViewController.compressSelection(_:))))
+        m.addItem(item(L("여기에 풀기"), #selector(FilePaneViewController.extractHere(_:))))
+        m.addItem(item(L("다른 페인에 풀기"), #selector(FilePaneViewController.extractToOtherPane(_:))))
         m.addItem(.separator())
         m.addItem(item(L("휴지통으로 이동"), #selector(FilePaneViewController.moveToTrash(_:)), "\u{8}"))
         m.addItem(item(L("영구 삭제…"), #selector(FilePaneViewController.deletePermanently(_:)), "\u{8}", [.command, .option]))
@@ -113,6 +118,8 @@ enum MainMenu {
         m.addItem(item(L("데스크탑"), #selector(FilePaneViewController.goDesktop(_:)), "d", [.command, .shift]))
         m.addItem(item(L("다운로드"), #selector(FilePaneViewController.goDownloads(_:)), "l", [.command, .option]))
         m.addItem(item(L("응용 프로그램"), #selector(FilePaneViewController.goApplications(_:)), "a", [.command, .shift]))
+        m.addItem(.separator())
+        m.addItem(item(L("찾기…"), #selector(MainWindowController.focusSearch(_:)), "f"))
         m.addItem(.separator())
         m.addItem(item(L("폴더로 이동…"), #selector(FilePaneViewController.goToPath(_:)), "g", [.command, .shift]))
         m.addItem(item(L("서버에 연결…"), #selector(MainWindowController.connectToServer(_:)), "k"))

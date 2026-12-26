@@ -37,6 +37,7 @@ enum AppSettings {
         static let rowSize = "rowSize"
         static let autoFolderSize = "autoFolderSize"
         static let recordRecentLocations = "recordRecentLocations"
+        static let cacheLimitMB = "cacheLimitMB"
     }
 
     static let foldersFirstChanged = Notification.Name("myM.foldersFirstChanged")
@@ -57,6 +58,7 @@ enum AppSettings {
             Key.rowSize: RowSize.medium.rawValue,
             Key.autoFolderSize: true,
             Key.recordRecentLocations: true,
+            Key.cacheLimitMB: 50,
         ])
         Formatters.applyDateStyle()
     }
@@ -101,6 +103,19 @@ enum AppSettings {
             } else {
                 RecentLocations.clear()   // 알림도 여기서 나간다
             }
+        }
+    }
+
+    /// OP-04: 캐시 상한 (MB). 고를 수 있는 값: 10, 50, 100, 500
+    static let cacheLimitChoices = [10, 50, 100, 500]
+    static var cacheLimitMB: Int {
+        get {
+            let value = UserDefaults.standard.integer(forKey: Key.cacheLimitMB)
+            return cacheLimitChoices.contains(value) ? value : 50
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Key.cacheLimitMB)
+            FolderSizeCache.shared.applyLimit()
         }
     }
 
@@ -201,14 +216,18 @@ enum DateDisplayStyle: String, CaseIterable {
     }
 }
 
+/// NF-32: 목록·인스펙터의 글자 크기. 행 높이와 아이콘 크기도 함께 바뀐다.
+/// (macOS는 다른 앱에 시스템 "텍스트 크기" 값을 알려 주지 않아 앱 안에서 고른다.
+///  사이드바는 시스템 설정 > 화면 모드 > 사이드바 아이콘 크기를 그대로 따른다.)
 enum RowSize: String, CaseIterable {
-    case small, medium, large
+    case small, medium, large, extraLarge
 
     var title: String {
         switch self {
         case .small: return L("작게")
         case .medium: return L("보통")
         case .large: return L("크게")
+        case .extraLarge: return L("아주 크게")
         }
     }
 
@@ -217,6 +236,46 @@ enum RowSize: String, CaseIterable {
         case .small: return 18
         case .medium: return 20
         case .large: return 24
+        case .extraLarge: return 28
+        }
+    }
+
+    /// 목록 본문 글자
+    var fontSize: CGFloat {
+        switch self {
+        case .small: return 11
+        case .medium: return 13
+        case .large: return 15
+        case .extraLarge: return 17
+        }
+    }
+
+    /// 인스펙터 맨 위의 파일·폴더 이름 (속성 글자보다 확실히 크게)
+    var titleFontSize: CGFloat {
+        switch self {
+        case .small: return 15
+        case .medium: return 17
+        case .large: return 19
+        case .extraLarge: return 22
+        }
+    }
+
+    /// 상태 표시줄·경로·인스펙터 속성 같은 작은 글자
+    var smallFontSize: CGFloat {
+        switch self {
+        case .small: return 10
+        case .medium: return 11
+        case .large: return 13
+        case .extraLarge: return 15
+        }
+    }
+
+    var iconSize: CGFloat {
+        switch self {
+        case .small: return 14
+        case .medium: return 16
+        case .large: return 18
+        case .extraLarge: return 20
         }
     }
 }
@@ -513,6 +572,11 @@ enum Formatters {
         AppSettings.dateStyle.configure(date)
     }
 
+    /// 개수: 12,345 (이 Mac의 지역 형식)
+    static func count(_ n: Int) -> String {
+        NumberFormatter.localizedString(from: NSNumber(value: n), number: .decimal)
+    }
+
     /// 재생 시간: 1:05, 1:02:03
     static func duration(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "--" }
@@ -562,6 +626,8 @@ enum Formatters {
 /// 아이콘 + 이름 셀. 디렉토리 페인(편집 가능)과 사이드바(편집 불가)에서 함께 쓴다.
 final class IconTextCell: NSTableCellView {
     private let badgeView = NSImageView()
+    private var iconWidth: NSLayoutConstraint!
+    private var iconHeight: NSLayoutConstraint!
 
     init(identifier: NSUserInterfaceItemIdentifier, editable: Bool) {
         super.init(frame: .zero)
@@ -588,11 +654,12 @@ final class IconTextCell: NSTableCellView {
         imageView = icon
         textField = label
 
+        iconWidth = icon.widthAnchor.constraint(equalToConstant: 16)
+        iconHeight = icon.heightAnchor.constraint(equalToConstant: 16)
         NSLayoutConstraint.activate([
             icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 16),
-            icon.heightAnchor.constraint(equalToConstant: 16),
+            iconWidth, iconHeight,
             label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
             label.trailingAnchor.constraint(equalTo: badgeView.leadingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -601,6 +668,13 @@ final class IconTextCell: NSTableCellView {
             badgeView.widthAnchor.constraint(equalToConstant: 14),
             badgeView.heightAnchor.constraint(equalToConstant: 14),
         ])
+    }
+
+    /// 설정의 글자 크기에 맞춘다 (디렉토리 페인만. 사이드바는 시스템 크기를 따른다)
+    func apply(_ size: RowSize) {
+        iconWidth.constant = size.iconSize
+        iconHeight.constant = size.iconSize
+        textField?.font = .systemFont(ofSize: size.fontSize)
     }
 
     /// 이름 오른쪽의 작은 표시 (iCloud 상태 등). nil이면 숨긴다.
@@ -638,6 +712,10 @@ final class PlainTextCell: NSTableCellView {
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+    }
+
+    func apply(_ size: RowSize) {
+        textField?.font = .monospacedDigitSystemFont(ofSize: size.fontSize, weight: .regular)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
