@@ -38,12 +38,28 @@ enum AppSettings {
         static let autoFolderSize = "autoFolderSize"
         static let recordRecentLocations = "recordRecentLocations"
         static let cacheLimitMB = "cacheLimitMB"
+        static let iconSize = "iconSize"
+        static let showIconItemInfo = "showIconItemInfo"
+        static let deleteMethod = "deleteMethod"
+        static let confirmTrash = "confirmTrash"
+        static let conflictDefault = "conflictDefault"
+        static let sizeStyle = "sizeStyle"
+        static let optionalColumns = "optionalColumns"
     }
 
     static let foldersFirstChanged = Notification.Name("myM.foldersFirstChanged")
     static let showHiddenFilesChanged = Notification.Name("myM.showHiddenFilesChanged")
     /// 날짜 형식·행 높이가 바뀜 → 목록을 다시 그린다
     static let viewSettingsChanged = Notification.Name("myM.viewSettingsChanged")
+    /// 아이콘 크기, 항목 정보 보기 (인스펙터는 다시 그릴 필요가 없어 따로 알린다)
+    static let iconViewSettingsChanged = Notification.Name("myM.iconViewSettingsChanged")
+
+    /// 삭제 방식이 바뀜 → 툴바 단추의 이름을 바꾼다
+    static let deleteMethodChanged = Notification.Name("myM.deleteMethodChanged")
+    /// 목록에 보일 추가 열(생성일, 권한)이 바뀜
+    static let optionalColumnsChanged = Notification.Name("myM.optionalColumnsChanged")
+
+    static let defaultIconSize: CGFloat = 64
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -59,8 +75,53 @@ enum AppSettings {
             Key.autoFolderSize: true,
             Key.recordRecentLocations: true,
             Key.cacheLimitMB: 50,
+            Key.iconSize: Double(defaultIconSize),
+            Key.showIconItemInfo: false,
+            Key.deleteMethod: DeleteMethod.trash.rawValue,
+            Key.confirmTrash: false,
+            Key.conflictDefault: ConflictDefault.ask.rawValue,
+            Key.sizeStyle: SizeDisplayStyle.decimal.rawValue,
         ])
         Formatters.applyDateStyle()
+    }
+
+    /// 3.6: ⌘⌫와 툴바 휴지통 단추가 하는 일 (기본: 휴지통으로 이동)
+    static var deleteMethod: DeleteMethod {
+        get { DeleteMethod(rawValue: UserDefaults.standard.string(forKey: Key.deleteMethod) ?? "") ?? .trash }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Key.deleteMethod)
+            NotificationCenter.default.post(name: deleteMethodChanged, object: nil)
+        }
+    }
+
+    /// 3.6: 휴지통으로 옮기기 전에 확인할지 (기본: 끔). 영구 삭제는 이 값과 관계없이 항상 확인한다 (FN-31).
+    static var confirmTrash: Bool {
+        get { UserDefaults.standard.bool(forKey: Key.confirmTrash) }
+        set { UserDefaults.standard.set(newValue, forKey: Key.confirmTrash) }
+    }
+
+    /// 3.6: 복사·이동할 곳에 같은 이름이 있을 때 (기본: 매번 묻기)
+    static var conflictDefault: ConflictDefault {
+        get { ConflictDefault(rawValue: UserDefaults.standard.string(forKey: Key.conflictDefault) ?? "") ?? .ask }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: Key.conflictDefault) }
+    }
+
+    /// 3.6: 파일 크기 표기 형식
+    static var sizeStyle: SizeDisplayStyle {
+        get { SizeDisplayStyle(rawValue: UserDefaults.standard.string(forKey: Key.sizeStyle) ?? "") ?? .decimal }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: Key.sizeStyle)
+            NotificationCenter.default.post(name: viewSettingsChanged, object: nil)
+        }
+    }
+
+    /// UI-22: 추가로 보일 열 (기본: 없음). 두 페인이 같이 쓴다.
+    static var optionalColumns: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: Key.optionalColumns) ?? []) }
+        set {
+            UserDefaults.standard.set(newValue.sorted(), forKey: Key.optionalColumns)
+            NotificationCenter.default.post(name: optionalColumnsChanged, object: nil)
+        }
     }
 
     /// FN-10: F5/F6 전에 확인 시트를 띄울지 (기본: 끔)
@@ -103,6 +164,26 @@ enum AppSettings {
             } else {
                 RecentLocations.clear()   // 알림도 여기서 나간다
             }
+        }
+    }
+
+    /// UI-28: 아이콘 보기의 아이콘 크기 (32~256pt, 기본 64). 두 페인이 같이 쓴다.
+    static var iconSize: CGFloat {
+        get { min(256, max(32, CGFloat(UserDefaults.standard.double(forKey: Key.iconSize)))) }
+        set {
+            let value = min(256, max(32, newValue))
+            guard value != iconSize else { return }
+            UserDefaults.standard.set(Double(value), forKey: Key.iconSize)
+            NotificationCenter.default.post(name: iconViewSettingsChanged, object: nil)
+        }
+    }
+
+    /// UI-28: 아이콘 보기의 "항목 정보 보기" (기본 끔, Finder와 같음)
+    static var showIconItemInfo: Bool {
+        get { UserDefaults.standard.bool(forKey: Key.showIconItemInfo) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: Key.showIconItemInfo)
+            NotificationCenter.default.post(name: iconViewSettingsChanged, object: nil)
         }
     }
 
@@ -180,7 +261,45 @@ enum AppSettings {
     }
 }
 
+// MARK: - 파일 작업 설정 (설정 > 파일 작업)
+
+enum DeleteMethod: String, CaseIterable {
+    case trash, permanent
+
+    var title: String {
+        switch self {
+        case .trash: return L("휴지통으로 이동")
+        case .permanent: return L("영구 삭제")
+        }
+    }
+}
+
+enum ConflictDefault: String, CaseIterable {
+    case ask, keepBoth, skip, replace
+
+    var title: String {
+        switch self {
+        case .ask: return L("매번 묻기")
+        case .keepBoth: return L("둘 다 유지")
+        case .skip: return L("건너뛰기")
+        case .replace: return L("파일은 대치, 폴더는 묻기")
+        }
+    }
+}
+
 // MARK: - 보기 설정 (설정 > 보기)
+
+enum SizeDisplayStyle: String, CaseIterable {
+    case decimal, binary, exact
+
+    var title: String {
+        switch self {
+        case .decimal: return L("Finder와 같게 (1KB = 1,000바이트)")
+        case .binary: return L("1,024 단위 (1KB = 1,024바이트)")
+        case .exact: return L("바이트까지 정확히 (1,234,567바이트)")
+        }
+    }
+}
 
 enum DateDisplayStyle: String, CaseIterable {
     case short, medium, long
@@ -474,7 +593,7 @@ enum CloudState: Sendable {
 
 // MARK: - 폴더 변경 감지 (FN-04)
 
-/// 폴더 안에 항목이 생기거나 지워지거나 이름이 바뀌면 알려 준다.
+/// 폴더 안에 항목이 생기거나 지워지거나 이름이 바뀌면 알려 준다. 볼륨이 해제되어 폴더에 접근할 수 없게 된 때도 알린다(.revoke).
 final class DirectoryWatcher {
     private var source: DispatchSourceFileSystemObject?
     private let onChange: @MainActor () -> Void
@@ -483,12 +602,17 @@ final class DirectoryWatcher {
         self.onChange = onChange
     }
 
-    func watch(_ url: URL) {
+    /// 폴더 안의 변경까지 모두
+    static let anyChange: DispatchSource.FileSystemEvent = [.write, .rename, .delete, .link, .revoke]
+    /// 폴더 자신이 옮겨지거나 지워지거나 접근할 수 없게 된 때만
+    static let goneOnly: DispatchSource.FileSystemEvent = [.rename, .delete, .revoke]
+
+    func watch(_ url: URL, events: DispatchSource.FileSystemEvent = DirectoryWatcher.anyChange) {
         stop()
         let fd = open(url.path, O_EVTONLY)
         guard fd >= 0 else { return }
         let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd, eventMask: [.write, .rename, .delete, .link], queue: .main)
+            fileDescriptor: fd, eventMask: events, queue: .main)
         let handler = onChange
         src.setEventHandler {
             MainActor.assumeIsolated { handler() }
@@ -597,8 +721,21 @@ enum Formatters {
         return f
     }()
 
+    private static let binaryByteCount: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .binary
+        return f
+    }()
+
+    /// 용량 (남은 공간, 진행률 등). 설정 > 보기 > 크기 표기의 단위를 따른다.
     static func bytes(_ value: Int64) -> String {
-        byteCount.string(fromByteCount: value)
+        (AppSettings.sizeStyle == .binary ? binaryByteCount : byteCount).string(fromByteCount: value)
+    }
+
+    /// 파일 크기 (목록의 크기 열, 선택한 항목의 합계). "바이트까지 정확히"면 전체 자릿수로 보인다.
+    static func fileSize(_ value: Int64) -> String {
+        guard AppSettings.sizeStyle == .exact else { return bytes(value) }
+        return LF("%@바이트", number.string(from: NSNumber(value: value)) ?? "\(value)")
     }
 
     static func bytesDetailed(_ value: Int64) -> String {
@@ -618,6 +755,24 @@ enum Formatters {
             result.append((mode & (1 << bit)) != 0 ? letters[(8 - bit) % 3] : "-")
         }
         return result
+    }
+}
+
+// MARK: - 볼륨 용량
+
+enum VolumeSpace {
+    static let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+
+    /// 남은 공간. "중요한 용도" 값은 APFS가 아닌 볼륨(exFAT, 네트워크 등)에서 0으로 올 수 있어
+    /// 일반 값과 견주어 큰 쪽을 쓴다. 알 수 없으면 nil.
+    static func free(_ v: URLResourceValues) -> Int64? {
+        [v.volumeAvailableCapacityForImportantUsage, v.volumeAvailableCapacity.map(Int64.init)].compactMap { $0 }.max()
+    }
+
+    static func free(at url: URL) -> Int64? {
+        var fresh = url
+        fresh.removeAllCachedResourceValues()   // URL이 기억해 둔 예전 값을 쓰지 않도록
+        return (try? fresh.resourceValues(forKeys: keys)).flatMap(free(_:))
     }
 }
 
@@ -722,6 +877,35 @@ final class PlainTextCell: NSTableCellView {
 }
 
 extension URL {
+    /// 이 경로가 없어졌으면 남아 있는 가장 가까운 상위 폴더, 아직 있으면 nil (FN-05).
+    /// "없음"이 확실할 때만 없어진 것으로 본다. 권한이 없거나 네트워크가 응답하지 않는 것은 없어진 것이 아니다.
+    /// 느린 볼륨에서는 오래 걸릴 수 있으므로 되도록 백그라운드에서 부른다.
+    var nearestExistingIfMissing: URL? {
+        func isMissing(_ url: URL) -> Bool {
+            var info = stat()
+            guard stat(url.path, &info) != 0 else { return false }
+            return errno == ENOENT || errno == ENOTDIR
+        }
+        var url = standardizedFileURL
+        guard isMissing(url) else { return nil }
+        while url.path != "/" && isMissing(url) { url = url.deletingLastPathComponent() }
+        return url
+    }
+
+    /// old 폴더의 이름이 new로 바뀌었을 때 이 경로가 새로 갖는 경로. 그 폴더와 관계없으면 nil.
+    func followingRename(from old: String, to new: String) -> URL? {
+        let path = standardizedFileURL.path
+        if path == old { return URL(fileURLWithPath: new, isDirectory: true) }
+        guard path.hasPrefix(old + "/") else { return nil }
+        return URL(fileURLWithPath: new + path.dropFirst(old.count), isDirectory: true)
+    }
+
+    /// 폴더 자신이거나 그 아래에 있는가 ("/Volumes/A"와 "/Volumes/AB"를 헷갈리지 않도록 "/"까지 본다)
+    func isInside(_ folder: URL) -> Bool {
+        let path = standardizedFileURL.path, base = folder.standardizedFileURL.path
+        return path == base || path.hasPrefix(base.hasSuffix("/") ? base : base + "/")
+    }
+
     /// 같은 볼륨에 있는지 비교한다 (드래그 시 이동/복사 기본값 결정용).
     func isOnSameVolume(as other: URL) -> Bool {
         let a = (try? resourceValues(forKeys: [.volumeIdentifierKey]))?.volumeIdentifier as? NSObject

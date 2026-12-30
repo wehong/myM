@@ -13,6 +13,7 @@ let package = Package(
                 .linkedFramework("Quartz"),
                 .linkedFramework("NetFS"),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("QuickLookThumbnailing"),
             ]
         )
     ],

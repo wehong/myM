@@ -94,6 +94,28 @@ enum MainMenu {
 
     private static func viewMenu() -> NSMenu {
         let m = NSMenu(title: L("보기"))
+        // UI-28: 보기 방식 (활성 페인)
+        m.addItem(item(L("목록으로 보기"), #selector(FilePaneViewController.showAsList(_:)), "1"))
+        m.addItem(item(L("아이콘으로 보기"), #selector(FilePaneViewController.showAsIcons(_:)), "2"))
+        m.addItem(.separator())
+        let sort = NSMenuItem(title: L("정렬 기준"), action: nil, keyEquivalent: "")
+        let sortMenu = NSMenu(title: L("정렬 기준"))
+        for (title, key) in FilePaneViewController.sortChoices {
+            let entry = item(title, #selector(FilePaneViewController.sortByKey(_:)))
+            entry.representedObject = key
+            sortMenu.addItem(entry)
+        }
+        sort.submenu = sortMenu
+        m.addItem(sort)
+        for (title, name) in [(L("생성일 열"), "created"), (L("권한 열"), "permissions")] {
+            let entry = item(title, #selector(FilePaneViewController.toggleOptionalColumn(_:)))
+            entry.representedObject = name
+            m.addItem(entry)
+        }
+        m.addItem(item(L("아이콘 크게"), #selector(FilePaneViewController.biggerIcons(_:)), "+"))
+        m.addItem(item(L("아이콘 작게"), #selector(FilePaneViewController.smallerIcons(_:)), "-"))
+        m.addItem(item(L("항목 정보 보기"), #selector(FilePaneViewController.toggleIconItemInfo(_:))))
+        m.addItem(.separator())
         m.addItem(item(L("숨김 파일 표시"), #selector(FilePaneViewController.toggleHiddenFiles(_:)), ".", [.command, .shift]))
         m.addItem(.separator())
         m.addItem(item(L("사이드바 표시/숨기기"), #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .option]))

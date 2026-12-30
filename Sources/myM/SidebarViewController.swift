@@ -21,6 +21,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let isVolume: Bool
         let isEjectable: Bool
         let detail: String?
+        /// 볼륨의 남은 용량 (UI-11). 작업이 끝나거나 앱으로 돌아오면 다시 읽는다.
+        var freeSpace: String?
         /// 사용자가 추가한 즐겨찾기면 true (삭제·이름 변경 가능)
         let isCustom: Bool
         /// 최근 위치 항목 (끌어서 순서를 바꿀 수 없다)
@@ -39,6 +41,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     var onSelect: ((URL) -> Void)?
+    var onEject: ((URL) -> Void)?
 
     private static let favoriteDragType = NSPasteboard.PasteboardType("io.github.wehong.myM.sidebar-favorite")
     private var favoritesSection: Section? { sections.first { $0.id == "favorites" } }
@@ -51,6 +54,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private var sections: [Section] = []
     private let headerID = NSUserInterfaceItemIdentifier("SidebarHeader")
     private let entryID = NSUserInterfaceItemIdentifier("SidebarEntry")
+    private let volumeID = NSUserInterfaceItemIdentifier("SidebarVolume")
 
     override func loadView() {
         let scroll = NSScrollView()
@@ -97,6 +101,41 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
                                                name: FavoritesStore.changed, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(recentsChanged(_:)),
                                                name: RecentLocations.changed, object: nil)
+        // 크기 표기 형식이 바뀌거나 다른 앱에서 돌아오면 남은 용량을 새로 보여 준다
+        NotificationCenter.default.addObserver(self, selector: #selector(freeSpaceMayHaveChanged(_:)),
+                                               name: AppSettings.viewSettingsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(freeSpaceMayHaveChanged(_:)),
+                                               name: NSApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @objc private func freeSpaceMayHaveChanged(_ note: Notification) {
+        refreshFreeSpace()
+    }
+
+    /// 볼륨의 남은 용량만 다시 읽어 보이는 줄을 고친다. 느린 네트워크 볼륨 때문에 화면이 멈추지 않게 백그라운드에서 읽는다.
+    func refreshFreeSpace() {
+        let urls = (sections.first { $0.id == "locations" }?.entries ?? []).map(\.url)
+        guard !urls.isEmpty else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            var texts: [URL: String] = [:]
+            for url in urls { texts[url] = Self.freeSpaceText(VolumeSpace.free(at: url)) }
+            let result = texts
+            await self?.applyFreeSpace(result)
+        }
+    }
+
+    private func applyFreeSpace(_ texts: [URL: String]) {
+        for entry in sections.first(where: { $0.id == "locations" })?.entries ?? [] {
+            guard let text = texts[entry.url], text != entry.freeSpace else { continue }
+            entry.freeSpace = text
+            let row = outlineView.row(forItem: entry)
+            guard row >= 0 else { continue }   // 그룹을 접어 둔 경우
+            (outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? VolumeCell)?.detailField.stringValue = text
+        }
+    }
+
+    nonisolated private static func freeSpaceText(_ bytes: Int64?) -> String? {
+        bytes.map { LF("%@ 남음", Formatters.bytes($0)) }
     }
 
     /// 사이드바 즐겨찾기(기본 항목 포함)에 이미 있는 폴더인가
@@ -152,6 +191,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let keys: [URLResourceKey] = [
             .volumeLocalizedNameKey,
             .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
             .volumeIsEjectableKey,
             .volumeIsRemovableKey,
             .volumeIsLocalKey,
@@ -161,12 +201,10 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             let v = try? url.resourceValues(forKeys: Set(keys))
             let name = v?.volumeLocalizedName ?? fm.displayName(atPath: url.path)
             let ejectable = (v?.volumeIsEjectable ?? false) || (v?.volumeIsRemovable ?? false) || !(v?.volumeIsLocal ?? true)
-            var detail: String? = nil
-            if let free = v?.volumeAvailableCapacityForImportantUsage {
-                detail = LF("남은 공간 %@", "\(Formatters.bytes(free))")
-            }
-            return Entry(url: url, name: name, icon: Self.smallIcon(for: url),
-                         isVolume: true, isEjectable: ejectable, detail: detail)
+            let entry = Entry(url: url, name: name, icon: Self.smallIcon(for: url),
+                              isVolume: true, isEjectable: ejectable, detail: url.path)
+            entry.freeSpace = Self.freeSpaceText(v.flatMap(VolumeSpace.free(_:)))
+            return entry
         }
 
         // 사용자가 끌어서 정한 순서 (기본 항목 포함). 순서에 없는 항목은 원래 자리 순으로 뒤에 붙는다
@@ -282,12 +320,46 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             return cell
         }
         guard let entry = item as? Entry else { return nil }
+        if entry.isVolume {
+            // UI-11: 이름 아래에 남은 용량, 외장·네트워크 볼륨은 오른쪽에 추출 단추
+            let cell = (outlineView.makeView(withIdentifier: volumeID, owner: self) as? VolumeCell)
+                ?? VolumeCell(identifier: volumeID)
+            cell.imageView?.image = entry.icon
+            cell.textField?.stringValue = entry.name
+            cell.detailField.stringValue = entry.freeSpace ?? ""
+            cell.toolTip = entry.detail
+            cell.ejectButton.isHidden = !entry.isEjectable
+            cell.ejectButton.target = self
+            cell.ejectButton.action = #selector(ejectButtonClicked(_:))
+            let title = LF("\"%@\" 추출", "\(entry.name)")
+            cell.ejectButton.toolTip = title
+            cell.ejectButton.setAccessibilityLabel(title)
+            return cell
+        }
         let cell = (outlineView.makeView(withIdentifier: entryID, owner: self) as? IconTextCell)
             ?? IconTextCell(identifier: entryID, editable: false)
         cell.imageView?.image = entry.icon
         cell.textField?.stringValue = entry.name
         cell.toolTip = entry.detail
         return cell
+    }
+
+    /// 볼륨은 두 줄이라 조금 높다. 나머지는 시스템의 사이드바 크기를 따른다.
+    func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+        let base: CGFloat
+        switch outlineView.effectiveRowSizeStyle {
+        case .small: base = 24
+        case .large: base = 32
+        default: base = 28
+        }
+        guard let entry = item as? Entry, entry.isVolume else { return base }
+        return base + 12
+    }
+
+    @objc private func ejectButtonClicked(_ sender: NSButton) {
+        let row = outlineView.row(for: sender)
+        guard row >= 0, let entry = outlineView.item(atRow: row) as? Entry, entry.isEjectable else { return }
+        onEject?(entry.url)
     }
 
     private func makeHeaderCell() -> NSTableCellView {
@@ -428,13 +500,57 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     @objc private func ejectClicked(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        do {
-            try NSWorkspace.shared.unmountAndEjectDevice(at: url)
-        } catch {
-            let alert = NSAlert(error: error)
-            alert.messageText = L("볼륨을 추출할 수 없습니다")
-            alert.runModal()
-        }
+        if let url = sender.representedObject as? URL { onEject?(url) }
     }
+}
+
+/// 볼륨 한 줄: 아이콘, 이름, 그 아래 남은 용량, 오른쪽 추출 단추 (UI-11)
+final class VolumeCell: NSTableCellView {
+    let detailField = NSTextField(labelWithString: "")
+    let ejectButton = NSButton()
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        let icon = NSImageView()
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        let name = NSTextField(labelWithString: "")
+        name.lineBreakMode = .byTruncatingMiddle
+        detailField.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        detailField.textColor = .secondaryLabelColor
+        detailField.lineBreakMode = .byTruncatingTail
+        ejectButton.image = NSImage(systemSymbolName: "eject.fill", accessibilityDescription: nil)
+        ejectButton.imagePosition = .imageOnly
+        ejectButton.isBordered = false
+        ejectButton.contentTintColor = .secondaryLabelColor
+        ejectButton.setContentHuggingPriority(.required, for: .horizontal)
+        for label in [name, detailField] {
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+
+        let labels = NSStackView(views: [name, detailField])
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 0
+        // 추출 단추를 숨기면 그 자리까지 이름이 쓴다
+        let row = NSStackView(views: [icon, labels, ejectButton])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.translatesAutoresizingMaskIntoConstraints = false
+        labels.setHuggingPriority(.defaultLow, for: .horizontal)
+        labels.setClippingResistancePriority(.defaultLow, for: .horizontal)
+        addSubview(row)
+        imageView = icon
+        textField = name
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 }

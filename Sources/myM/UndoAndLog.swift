@@ -21,6 +21,8 @@ final class FileUndo: NSObject {
 
     /// 실행 취소로 파일이 바뀐 뒤 목록을 새로 읽게 한다
     var onChange: (() -> Void)?
+    /// 이름 변경을 되돌리거나 다시 실행했을 때, 그 폴더를 보던 페인이 새 경로를 따라가게 한다
+    var onRename: ((_ old: URL, _ new: URL) -> Void)?
 
     private override init() {}
 
@@ -74,6 +76,11 @@ final class FileUndo: NSObject {
                 }
                 try FileManager.default.moveItem(at: move.from, to: move.to)
                 done.append(move)
+                // 같은 폴더 안에서 옮긴 것은 이름만 바뀐 것이다
+                if move.from.deletingLastPathComponent().standardizedFileURL.path
+                    == move.to.deletingLastPathComponent().standardizedFileURL.path {
+                    onRename?(move.from, move.to)
+                }
             } catch {
                 errors.append("\(move.from.lastPathComponent): \(FileErrorAdvice.describe(error))")
             }

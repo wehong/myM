@@ -151,7 +151,7 @@ final class InspectorViewController: NSViewController, NSTextFieldDelegate {
                 let v = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
                 if v?.isDirectory == true { folders += 1 } else { total += Int64(v?.fileSize ?? 0) }
             }
-            addRow(L("파일 크기 합계"), Formatters.bytes(total))
+            addRow(L("파일 크기 합계"), Formatters.fileSize(total))
             if folders > 0 {
                 addRow(L("폴더"), LF("%@개 (크기 합계에서 제외)", "\(folders)"))
             }

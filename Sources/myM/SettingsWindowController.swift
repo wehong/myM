@@ -46,7 +46,13 @@ final class SettingsViewController: NSViewController {
     private var clearRecentsButton: NSButton!
     private let cacheLimitPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let cacheUsageLabel = NSTextField(labelWithString: "")
+    private let iconInfoCheckbox = NSButton(checkboxWithTitle: L("아이콘 보기에서 항목 정보 보기"), target: nil, action: nil)
+    private let viewModeUsageLabel = NSTextField(labelWithString: "")
     private let recordRecentsCheckbox = NSButton(checkboxWithTitle: L("최근 위치 기록"), target: nil, action: nil)
+    private let sizeStylePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let conflictPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let deleteMethodPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let confirmTrashCheckbox = NSButton(checkboxWithTitle: L("휴지통으로 옮기기 전에 확인"), target: nil, action: nil)
     private static let noteWidth: CGFloat = 430
 
     override func loadView() {
@@ -73,8 +79,8 @@ final class SettingsViewController: NSViewController {
         foldersFirstCheckbox.target = self
         foldersFirstCheckbox.action = #selector(foldersFirstChanged(_:))
 
-        let resetButton = NSButton(title: L("윈도우 위치·크기와 열 폭 초기화…"), target: self, action: #selector(resetLayoutClicked(_:)))
-        let resetNote = note(L("윈도우를 기본 크기(1280×780)로 화면 가운데에 두고, 사이드바 180pt · 인스펙터 280pt · 두 페인은 남은 폭을 반씩 나눕니다."))
+        let resetButton = NSButton(title: L("윈도우 위치·크기, 열 폭, 아이콘 크기 초기화…"), target: self, action: #selector(resetLayoutClicked(_:)))
+        let resetNote = note(L("윈도우를 기본 크기(1280×780)로 화면 가운데에 두고, 사이드바 180pt · 인스펙터 280pt · 두 페인은 남은 폭을 반씩 나눕니다. 아이콘 보기의 아이콘은 64pt로 돌아갑니다."))
 
         let openSettingsButton = NSButton(title: L("시스템 설정 열기"), target: self, action: #selector(openPermissionSettings(_:)))
         fdaWarningCheckbox.target = self
@@ -106,6 +112,9 @@ final class SettingsViewController: NSViewController {
         datePopup.addItems(withTitles: DateDisplayStyle.allCases.map(\.title))
         datePopup.target = self
         datePopup.action = #selector(dateStyleChanged(_:))
+        sizeStylePopup.addItems(withTitles: SizeDisplayStyle.allCases.map(\.title))
+        sizeStylePopup.target = self
+        sizeStylePopup.action = #selector(sizeStyleChanged(_:))
         rowSizePopup.addItems(withTitles: RowSize.allCases.map(\.title))
         rowSizePopup.target = self
         rowSizePopup.action = #selector(rowSizeChanged(_:))
@@ -118,6 +127,16 @@ final class SettingsViewController: NSViewController {
         confirmTransfersCheckbox.target = self
         confirmTransfersCheckbox.action = #selector(confirmTransfersChanged(_:))
         let confirmNote = note(L("켜면 대상 폴더와 항목 수를 보여 주고 확인한 뒤 실행합니다. 끄면 바로 실행하고, ⌘Z로 되돌릴 수 있습니다."))
+        conflictPopup.addItems(withTitles: ConflictDefault.allCases.map(\.title))
+        conflictPopup.target = self
+        conflictPopup.action = #selector(conflictDefaultChanged(_:))
+        let conflictNote = note(L("복사·이동할 곳에 같은 이름이 있을 때 묻지 않고 처리하는 방법입니다. 대치한 파일은 되돌릴 수 없습니다. 폴더를 대치하면 안의 내용이 모두 사라지므로, 대치를 골라도 폴더는 묻습니다."))
+        deleteMethodPopup.addItems(withTitles: DeleteMethod.allCases.map(\.title))
+        deleteMethodPopup.target = self
+        deleteMethodPopup.action = #selector(deleteMethodChanged(_:))
+        confirmTrashCheckbox.target = self
+        confirmTrashCheckbox.action = #selector(confirmTrashChanged(_:))
+        let deleteNote = note(L("⌘⌫, 툴바의 삭제 단추, 오른쪽 클릭 메뉴에 함께 적용됩니다. 영구 삭제는 되돌릴 수 없어 항상 확인합니다."))
         concurrencyPopup.addItems(withTitles: (1...4).map { LF("%@개", "\($0)") })
         concurrencyPopup.target = self
         concurrencyPopup.action = #selector(concurrencyChanged(_:))
@@ -127,6 +146,17 @@ final class SettingsViewController: NSViewController {
         let openLogButton = NSButton(title: L("로그 폴더 열기"), target: self, action: #selector(openLogFolder(_:)))
         let logNote = note(LF("파일 작업 기록은 %@에 날짜별로 남고, 30일이 지나면 지워집니다.", "\(AppLog.folderURL.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))"))
         clearRecentsButton = NSButton(title: L("최근 위치 목록 비우기"), target: self, action: #selector(clearRecents(_:)))
+        // 보기: 아이콘 보기 (UI-28)
+        iconInfoCheckbox.target = self
+        iconInfoCheckbox.action = #selector(iconInfoChanged(_:))
+        let iconInfoNote = note(L("켜면 아이콘 이름 아래에 폴더의 항목 수, 이미지 해상도, 소리·동영상 재생 시간, 볼륨 용량을 파란 글씨로 보여 줍니다. 아이콘 크기는 아이콘 보기의 상태 표시줄 슬라이더나 ⌘+ / ⌘−로 바꿉니다."))
+
+        // 고급: 폴더별 보기 기록
+        viewModeUsageLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        viewModeUsageLabel.textColor = .secondaryLabelColor
+        let clearViewModesButton = NSButton(title: L("모두 목록 보기로 되돌리기"), target: self, action: #selector(clearViewModes(_:)))
+        let viewModeNote = note(L("아이콘 보기로 바꾼 폴더만 아이콘으로 열고, 그 밖의 폴더는 항상 목록으로 엽니다. 기록은 폴더 안이 아니라 myM 전용 파일에 남습니다. 되돌려도 폴더와 파일은 바뀌지 않습니다."))
+
         // 고급: 캐시 (OP-04)
         cacheLimitPopup.addItems(withTitles: AppSettings.cacheLimitChoices.map { "\($0) MB" })
         cacheLimitPopup.target = self
@@ -150,7 +180,10 @@ final class SettingsViewController: NSViewController {
         let display = page([
             header(L("목록")), showHiddenCheckbox, hiddenNote, foldersFirstCheckbox,
             labeled(L("날짜 형식:"), datePopup),
+            labeled(L("크기 표기:"), sizeStylePopup),
             labeled(L("글자 크기:"), rowSizePopup), textSizeNote,
+            spacer(),
+            header(L("아이콘 보기")), iconInfoCheckbox, iconInfoNote,
             spacer(),
             header(L("인스펙터")), autoFolderSizeCheckbox, folderSizeNote,
             spacer(),
@@ -158,7 +191,11 @@ final class SettingsViewController: NSViewController {
         ])
         let fileOps = page([
             header(L("복사·이동")), confirmTransfersCheckbox, confirmNote,
+            labeled(L("이름이 겹칠 때:"), conflictPopup), conflictNote,
             spacer(),
+            header(L("삭제")), labeled(L("삭제 방식:"), deleteMethodPopup), confirmTrashCheckbox, deleteNote,
+            spacer(),
+            header(L("작업")),
             labeled(L("동시에 실행할 작업 수:"), concurrencyPopup), concurrencyNote,
         ])
         let permissions = page([
@@ -170,6 +207,8 @@ final class SettingsViewController: NSViewController {
             header(L("최근 위치")), recordRecentsCheckbox, clearRecentsButton, recentsNote,
             spacer(),
             header(L("캐시")), labeled(L("최대 크기:"), cacheLimitPopup), cacheUsageLabel, clearCacheButton, cacheNote,
+            spacer(),
+            header(L("아이콘 보기로 여는 폴더")), viewModeUsageLabel, clearViewModesButton, viewModeNote,
         ])
 
         let tabView = NSTabView()
@@ -190,11 +229,11 @@ final class SettingsViewController: NSViewController {
             tabView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
             tabView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
             root.widthAnchor.constraint(equalToConstant: 520),
-            root.heightAnchor.constraint(greaterThanOrEqualToConstant: 600),
+            root.heightAnchor.constraint(greaterThanOrEqualToConstant: 720),
             startFolderLabel.widthAnchor.constraint(equalToConstant: 220),
         ])
         for field in [resetNote, startNote, hiddenNote, terminalNote, appearanceNote, permissionLabel,
-                      folderSizeNote, textSizeNote, cacheNote, confirmNote, concurrencyNote, logNote, recentsNote] {
+                      folderSizeNote, textSizeNote, cacheNote, iconInfoNote, viewModeNote, confirmNote, conflictNote, deleteNote, concurrencyNote, logNote, recentsNote] {
             field.widthAnchor.constraint(equalToConstant: Self.noteWidth).isActive = true
         }
         view = root
@@ -277,12 +316,18 @@ final class SettingsViewController: NSViewController {
         recentsChanged(nil)
         cacheLimitPopup.selectItem(at: AppSettings.cacheLimitChoices.firstIndex(of: AppSettings.cacheLimitMB) ?? 1)
         updateCacheUsage()
+        updateViewModeUsage()
+        iconInfoCheckbox.state = AppSettings.showIconItemInfo ? .on : .off
         updateStartLocationControls()
         updateTerminalControls()
         appearancePopup.selectItem(at: AppearanceMode.allCases.firstIndex(of: AppSettings.appearanceMode) ?? 0)
         showHiddenCheckbox.state = AppSettings.showHiddenFiles ? .on : .off
         foldersFirstCheckbox.state = AppSettings.foldersFirst ? .on : .off
         datePopup.selectItem(at: DateDisplayStyle.allCases.firstIndex(of: AppSettings.dateStyle) ?? 1)
+        sizeStylePopup.selectItem(at: SizeDisplayStyle.allCases.firstIndex(of: AppSettings.sizeStyle) ?? 0)
+        conflictPopup.selectItem(at: ConflictDefault.allCases.firstIndex(of: AppSettings.conflictDefault) ?? 0)
+        deleteMethodPopup.selectItem(at: DeleteMethod.allCases.firstIndex(of: AppSettings.deleteMethod) ?? 0)
+        updateConfirmTrash()
         rowSizePopup.selectItem(at: RowSize.allCases.firstIndex(of: AppSettings.rowSize) ?? 1)
         autoFolderSizeCheckbox.state = AppSettings.autoFolderSize ? .on : .off
         confirmTransfersCheckbox.state = AppSettings.confirmTransfers ? .on : .off
@@ -302,6 +347,37 @@ final class SettingsViewController: NSViewController {
         let styles = DateDisplayStyle.allCases
         guard sender.indexOfSelectedItem >= 0, sender.indexOfSelectedItem < styles.count else { return }
         AppSettings.dateStyle = styles[sender.indexOfSelectedItem]
+    }
+
+    @objc private func sizeStyleChanged(_ sender: NSPopUpButton) {
+        let styles = SizeDisplayStyle.allCases
+        guard styles.indices.contains(sender.indexOfSelectedItem) else { return }
+        AppSettings.sizeStyle = styles[sender.indexOfSelectedItem]
+        updateCacheUsage()
+    }
+
+    @objc private func conflictDefaultChanged(_ sender: NSPopUpButton) {
+        let choices = ConflictDefault.allCases
+        guard choices.indices.contains(sender.indexOfSelectedItem) else { return }
+        AppSettings.conflictDefault = choices[sender.indexOfSelectedItem]
+    }
+
+    @objc private func deleteMethodChanged(_ sender: NSPopUpButton) {
+        let methods = DeleteMethod.allCases
+        guard methods.indices.contains(sender.indexOfSelectedItem) else { return }
+        AppSettings.deleteMethod = methods[sender.indexOfSelectedItem]
+        updateConfirmTrash()
+    }
+
+    @objc private func confirmTrashChanged(_ sender: NSButton) {
+        AppSettings.confirmTrash = sender.state == .on
+    }
+
+    /// 영구 삭제는 항상 확인하므로, 그때는 켜진 채로 바꿀 수 없게 보인다
+    private func updateConfirmTrash() {
+        let permanent = AppSettings.deleteMethod == .permanent
+        confirmTrashCheckbox.state = permanent || AppSettings.confirmTrash ? .on : .off
+        confirmTrashCheckbox.isEnabled = !permanent
     }
 
     @objc private func rowSizeChanged(_ sender: NSPopUpButton) {
@@ -333,6 +409,20 @@ final class SettingsViewController: NSViewController {
         guard sender.indexOfSelectedItem >= 0, sender.indexOfSelectedItem < choices.count else { return }
         AppSettings.cacheLimitMB = choices[sender.indexOfSelectedItem]
         updateCacheUsage()
+    }
+
+    @objc private func iconInfoChanged(_ sender: NSButton) {
+        AppSettings.showIconItemInfo = sender.state == .on
+    }
+
+    @objc private func clearViewModes(_ sender: Any?) {
+        IconFolderStore.shared.clear()
+        AppLog.write(L("모든 폴더를 목록 보기로 되돌림"))
+        updateViewModeUsage()
+    }
+
+    private func updateViewModeUsage() {
+        viewModeUsageLabel.stringValue = LF("기억한 폴더 %@개", Formatters.count(IconFolderStore.shared.count))
     }
 
     @objc private func clearCache(_ sender: Any?) {
@@ -373,7 +463,7 @@ final class SettingsViewController: NSViewController {
         guard let window = view.window else { return }
         let alert = NSAlert()
         alert.messageText = L("레이아웃을 초기화할까요?")
-        alert.informativeText = L("메인 윈도우의 위치·크기와 열 폭이 기본값으로 돌아갑니다. 숨긴 사이드바와 인스펙터도 다시 표시됩니다.")
+        alert.informativeText = L("메인 윈도우의 위치·크기와 열 폭, 아이콘 보기의 아이콘 크기가 기본값으로 돌아갑니다. 숨긴 사이드바와 인스펙터도 다시 표시됩니다.")
         alert.addButton(withTitle: L("초기화"))
         alert.addButton(withTitle: L("취소"))
         alert.beginSheetModal(for: window) { [weak self] response in

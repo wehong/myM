@@ -44,14 +44,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
-    /// FN-24: 복사·이동 중에 끝내려 하면 경고한다. 끝내기로 하면 작업을 모두 취소하고,
+    /// FN-24: 작업 중에 끝내려 하면 경고한다. 끝내기로 하면 작업을 모두 취소하고,
     /// 반쯤 복사된 파일이 정리된 뒤에 종료한다.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard TransferCenter.shared.hasActiveJobs else { return .terminateNow }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L("진행 중인 작업이 있습니다")
-        alert.informativeText = L("지금 종료하면 진행 중인 복사·이동을 취소합니다. 끝나지 않은 항목은 원래 자리에 그대로 남습니다.")
+        alert.informativeText = L("지금 종료하면 진행 중인 작업을 취소합니다. 복사·이동이 끝나지 않은 항목은 원래 자리에 그대로 남고, 이미 영구 삭제한 항목은 되돌릴 수 없습니다.")
         alert.addButton(withTitle: L("작업 계속"))
         alert.addButton(withTitle: L("취소하고 종료"))
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
@@ -63,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        IconFolderStore.shared.saveIfNeeded()
         AppLog.write(L("myM 종료"))
     }
 

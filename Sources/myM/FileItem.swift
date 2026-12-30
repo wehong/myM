@@ -18,6 +18,8 @@ struct FileItem: Hashable, Sendable {
     let isCloudItem: Bool
     /// 동기화 상태 (최신이면 nil)
     let cloudState: CloudState?
+    /// 권한 비트. 권한 열을 켰을 때만 읽는다 (UI-22)
+    let mode: Int?
 
     static let resourceKeys: [URLResourceKey] = CloudState.resourceKeys + [
         .nameKey,
@@ -47,6 +49,9 @@ struct FileItem: Hashable, Sendable {
         let cloud = CloudState.read(v)
         self.isCloudItem = cloud.isCloud
         self.cloudState = cloud.state
+        var info = stat()
+        self.mode = AppSettings.optionalColumns.contains("permissions") && lstat(url.path, &info) == 0
+            ? Int(info.st_mode) : nil
     }
 
     /// 페인 안에서 들어갈 수 있는 폴더인가. 패키지(.app 등)는 파일처럼 다룬다 (UI-27).

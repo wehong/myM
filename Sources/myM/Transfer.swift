@@ -165,9 +165,100 @@ enum CopyEngine {
     }
 }
 
+// MARK: - 영구 삭제
+
+/// 폴더를 안쪽부터 하나씩 지운다. 큰 폴더를 지우는 동안 진행 상황을 보여 주고 일시정지·취소할 수 있다.
+enum DeleteEngine {
+    /// 지울 파일과 폴더의 수 (진행률의 분모). 링크는 따라가지 않는다.
+    static func count(_ url: URL, counter: ProgressCounter) -> Int64 {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
+              let enumerator = FileManager.default.enumerator(atPath: url.path) else { return 1 }
+        var total: Int64 = 1
+        while !counter.isCancelled {
+            let more = autoreleasepool { enumerator.nextObject() != nil }
+            if !more { break }
+            total += 1
+        }
+        return total
+    }
+
+    /// 항목 하나를 지운다. 일부가 지워지지 않으면 나머지는 계속 지우고, 처음 만난 오류를 던진다.
+    /// 취소되면 그 자리에서 멈추고 false를 돌려준다. 이미 지운 것은 되돌릴 수 없다.
+    static func remove(_ url: URL, counter: ProgressCounter) throws -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            let code = errno
+            if code == ENOENT { return true }   // 이미 없다
+            throw posixError(code)
+        }
+        var failure: Error?
+        let removed = removeTree(url.path, device: info.st_dev, counter: counter, failure: &failure)
+        if let failure { throw failure }
+        return removed
+    }
+
+    private static func removeTree(_ path: String, device: dev_t, counter: ProgressCounter,
+                                   failure: inout Error?) -> Bool {
+        counter.waitIfPaused()
+        if counter.isCancelled { return false }
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            // exFAT 등에서는 파일을 지우면 짝이 되는 "._이름"도 함께 없어진다
+            return finishStep(errno, counter: counter, failure: &failure)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else {   // 파일, 링크 (링크는 링크만 지운다)
+            let code = unlink(path) == 0 ? 0 : errno
+            return finishStep(code, counter: counter, failure: &failure)
+        }
+        // 폴더 안에 다른 볼륨이 연결되어 있으면 그 내용은 건드리지 않는다
+        guard info.st_dev == device else {
+            return finishStep(EBUSY, counter: counter, failure: &failure)
+        }
+        // 지우는 사이에 새 파일(.DS_Store 등)이 생기면 한 번 더 비운다
+        for attempt in 0..<2 {
+            let names: [String]
+            do {
+                names = try FileManager.default.contentsOfDirectory(atPath: path)
+            } catch {
+                if rmdir(path) == 0 { return finishStep(0, counter: counter, failure: &failure) }
+                if failure == nil { failure = error }
+                return false
+            }
+            var emptied = true
+            for name in names {
+                let removed = autoreleasepool {
+                    removeTree(path + "/" + name, device: device, counter: counter, failure: &failure)
+                }
+                if !removed { emptied = false }
+                if counter.isCancelled { return false }
+            }
+            guard emptied else { return false }   // 원인은 이미 failure에 있다
+            let code = rmdir(path) == 0 ? 0 : errno
+            if code == ENOTEMPTY && attempt == 0 { continue }
+            return finishStep(code, counter: counter, failure: &failure)
+        }
+        return false
+    }
+
+    /// 시스템 호출 결과를 기록한다. 0과 "없음"은 지워진 것으로 본다.
+    private static func finishStep(_ code: Int32, counter: ProgressCounter, failure: inout Error?) -> Bool {
+        if code == 0 || code == ENOENT {
+            counter.finishFile(1)
+            return true
+        }
+        if failure == nil { failure = posixError(code) }
+        return false
+    }
+
+    private static func posixError(_ code: Int32) -> Error {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+}
+
 // MARK: - 작업 (UI-42, FN-21 ~ FN-24)
 
-/// 진행 중이거나 차례를 기다리는 복사·이동 작업 하나.
+/// 진행 중이거나 차례를 기다리는 작업 하나 (복사·이동·삭제·압축 등).
 @MainActor
 final class TransferJob {
     let title: String
@@ -178,6 +269,8 @@ final class TransferJob {
     fileprivate var hasSlot = false
     /// 진행률을 알 수 없는 작업(압축·풀기)이 보여 줄 문구. 있으면 막대가 계속 움직인다.
     var activityText: String?
+    /// 진행률을 바이트가 아니라 항목 수로 센다 (삭제)
+    var countsItems = false
 
     init(title: String, itemCount: Int) {
         self.title = title
@@ -211,14 +304,22 @@ final class TransferCenter {
         var done: Int64 = 0
         var total: Int64 = 0
         var known = true
+        var fractions: [Double] = []
+        var units = Set<Bool>()
         for id in order {
             guard let job = jobs[id]?.job else { continue }
             let s = job.counter.snapshot
             if s.preparing { known = false }
             done += s.done
             total += s.total
+            fractions.append(s.total > 0 ? min(1, Double(s.done) / Double(s.total)) : 0)
+            units.insert(job.countsItems)
         }
-        let fraction: Double? = (known && total > 0) ? min(1, Double(done) / Double(total)) : nil
+        guard known, total > 0 else { return (jobs.count, nil) }
+        // 바이트로 세는 작업과 항목 수로 세는 작업이 섞이면 더할 수 없으므로 평균을 낸다
+        let fraction = units.count > 1
+            ? fractions.reduce(0, +) / Double(fractions.count)
+            : min(1, Double(done) / Double(total))
         return (jobs.count, fraction)
     }
 
@@ -256,6 +357,11 @@ final class TransferCenter {
         }
         // 차례가 오면 finish()에서 runningCount를 이미 올려 두었다
         job.hasSlot = true
+        job.isWaiting = false
+    }
+
+    /// 차례를 기다리지 않고 바로 시작한다. 금방 끝나는 휴지통 이동이 긴 복사 뒤에서 기다리지 않도록.
+    func startWithoutSlot(_ job: TransferJob) {
         job.isWaiting = false
     }
 
@@ -487,12 +593,6 @@ final class TransferRowView: NSView {
             detailLabel.stringValue = L("대기 중 (앞의 작업이 끝나면 시작합니다)")
             return
         }
-        if s.preparing {
-            bar.isIndeterminate = true
-            bar.startAnimation(nil)
-            detailLabel.stringValue = L("크기를 계산하는 중…")
-            return
-        }
         if let activity = job.activityText {
             bar.isIndeterminate = true
             if s.paused {
@@ -504,10 +604,22 @@ final class TransferRowView: NSView {
             }
             return
         }
+        if s.preparing {
+            bar.isIndeterminate = true
+            bar.startAnimation(nil)
+            detailLabel.stringValue = job.countsItems ? L("항목 수를 세는 중…") : L("크기를 계산하는 중…")
+            return
+        }
         bar.stopAnimation(nil)
         bar.isIndeterminate = false
         let fraction = s.total > 0 ? Double(s.done) / Double(s.total) : 0
         bar.doubleValue = min(1, fraction)
+
+        if job.countsItems {
+            detailLabel.stringValue = LF("%@ / %@개 항목", Formatters.count(Int(s.done)), Formatters.count(Int(s.total)))
+                + (s.paused ? L(" · 일시정지됨") : "")
+            return
+        }
 
         var text = "\(Formatters.bytes(s.done)) / \(Formatters.bytes(s.total))"
         if s.paused {

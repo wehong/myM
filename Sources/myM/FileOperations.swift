@@ -30,6 +30,7 @@ enum FileOperations {
         var steps: [Step] = []
         var applyToAll: ConflictChoice?
         var applyToAllFolders: ConflictChoice?
+        var autoSkipped = 0
 
         for rawSource in sources {
             let source = rawSource.standardizedFileURL
@@ -53,6 +54,9 @@ enum FileOperations {
                     choice = all
                 } else if !bothFolders, let all = applyToAll {
                     choice = all
+                } else if let preset = presetChoice(source: source, destination: destination) {
+                    choice = preset   // 설정 > 파일 작업 > 이름이 겹칠 때
+                    if preset == .skip { autoSkipped += 1 }
                 } else {
                     guard let answer = askConflict(name: source.lastPathComponent,
                                                    bothFolders: bothFolders,
@@ -73,9 +77,31 @@ enum FileOperations {
             steps.append(Step(source: source, destination: destination, choice: choice))
         }
 
-        guard !steps.isEmpty else { return }
+        // 묻지 않고 건너뛴 항목이 있으면 끝난 뒤에 알린다 (모두 복사된 것으로 알지 않도록)
+        let skipped = autoSkipped
+        let notifySkipped: @MainActor () -> Void = {
+            guard skipped > 0 else { return }
+            showError(LF("같은 이름의 항목이 이미 있어 %@개를 건너뛰었습니다. 설정 > 파일 작업에서 바꿀 수 있습니다.",
+                         Formatters.count(skipped)), window: window)
+        }
+        guard !steps.isEmpty else { notifySkipped(); return }
         run(steps, mode: mode, title: mode == .copy ? L("복사") : L("이동"),
-            undoName: mode == .copy ? L("복사") : L("이동"), window: window, completion: completion)
+            undoName: mode == .copy ? L("복사") : L("이동"), window: window) {
+            completion()
+            notifySkipped()
+        }
+    }
+
+    /// 설정에서 정해 둔 이름 충돌 처리. 물어봐야 하면 nil.
+    /// "대치"는 파일끼리만 자동으로 한다: 폴더를 대치하면 그 안의 내용이 모두 사라지기 때문이다.
+    private static func presetChoice(source: URL, destination: URL) -> ConflictChoice? {
+        switch AppSettings.conflictDefault {
+        case .ask: return nil
+        case .keepBoth: return .keepBoth
+        case .skip: return .skip
+        case .replace:
+            return isRealDirectory(source) || isRealDirectory(destination) ? nil : .replace
+        }
     }
 
     /// FN-62: 같은 폴더에 "이름 사본"으로 복제한다.
@@ -234,10 +260,7 @@ enum FileOperations {
     /// 필요한 공간이 남은 공간보다 크면 안내 문구를 돌려준다.
     nonisolated private static func spaceShortage(needed: Int64, at directory: URL) -> String? {
         guard needed > 0 else { return nil }
-        let v = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
-                                                        .volumeAvailableCapacityKey])
-        guard let available = v?.volumeAvailableCapacityForImportantUsage
-                ?? v?.volumeAvailableCapacity.map(Int64.init) else { return nil }
+        guard let available = VolumeSpace.free(at: directory) else { return nil }
         guard needed > available else { return nil }
         return LF("대상 볼륨에 공간이 부족합니다. 필요한 공간 %@, 남은 공간 %@.", "\(Formatters.bytes(needed))", "\(Formatters.bytes(available))")
     }
@@ -409,35 +432,107 @@ enum FileOperations {
     // MARK: - 삭제 (FN-30 ~ FN-32)
 
     static func trash(_ urls: [URL], window: NSWindow?, completion: @escaping @MainActor () -> Void) {
-        var notTrashed: [URL] = []
-        var firstReason: String?
-        var pairs: [(original: URL, trashed: URL)] = []
-        for url in urls {
-            do {
-                var resulting: NSURL?
-                try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
-                if let trashed = resulting as URL? { pairs.append((url, trashed)) }
-            } catch {
-                notTrashed.append(url)
-                if firstReason == nil { firstReason = FileErrorAdvice.describe(error) }
+        guard !urls.isEmpty else { return }
+        // FN-20: 백그라운드에서 실행한다. 네트워크 볼륨처럼 오래 걸려도 화면이 멈추지 않는다.
+        let job = TransferJob(title: L("휴지통으로 이동"), itemCount: urls.count)
+        let counter = job.counter
+        job.countsItems = true
+        counter.setTotal(Int64(urls.count))
+        TransferCenter.shared.enqueue(job, near: window)
+        TransferCenter.shared.startWithoutSlot(job)
+
+        Task.detached(priority: .userInitiated) {
+            var trashedPairs: [(original: URL, trashed: URL)] = []
+            var failed: [URL] = []
+            var reason: String?
+            for (index, url) in urls.enumerated() {
+                counter.waitIfPaused()
+                if counter.isCancelled { break }
+                counter.beginItem(index: index, name: url.lastPathComponent)
+                do {
+                    var resulting: NSURL?
+                    try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+                    if let trashed = resulting as URL? { trashedPairs.append((url, trashed)) }
+                } catch {
+                    // 이미 없어진 항목(두 번 눌렀을 때 등)은 지나간다
+                    if FileErrorAdvice.kind(of: error) != .notFound {
+                        failed.append(url)
+                        if reason == nil { reason = FileErrorAdvice.describe(error) }
+                    }
+                }
+                counter.finishFile(1)
             }
-        }
-        if !pairs.isEmpty {
-            FileUndo.shared.registerTrash(pairs)   // FN-33: ⌘Z로 되돌릴 수 있다
-            AppLog.write(LF("휴지통으로 이동: %@", "\(pairs.map(\.original.path).joined(separator: ", "))"))
-        }
-        completion()
-        if !notTrashed.isEmpty {
-            // FN-32: 휴지통을 쓸 수 없는 위치(일부 네트워크·외장 볼륨 등)는 영구 삭제 여부를 묻는다
-            confirmPermanentDelete(notTrashed,
-                                   reason: LF("휴지통으로 옮길 수 없습니다. (%@)", "\(firstReason ?? L("알 수 없는 이유"))"),
-                                   window: window,
-                                   completion: completion)
+            let pairs = trashedPairs
+            let notTrashed = failed
+            let firstReason = reason
+            await MainActor.run {
+                TransferCenter.shared.finish(job)
+                if !pairs.isEmpty {
+                    FileUndo.shared.registerTrash(pairs)   // FN-33: ⌘Z로 되돌릴 수 있다
+                    AppLog.write(LF("휴지통으로 이동: %@", "\(pairs.map(\.original.path).joined(separator: ", "))"))
+                }
+                completion()
+                if !notTrashed.isEmpty && !counter.isCancelled {
+                    // FN-32: 휴지통을 쓸 수 없는 위치(일부 네트워크·외장 볼륨 등)는 영구 삭제 여부를 묻는다
+                    confirmPermanentDelete(notTrashed,
+                                           reason: LF("휴지통으로 옮길 수 없습니다. (%@)", "\(firstReason ?? L("알 수 없는 이유"))"),
+                                           window: window,
+                                           completion: completion)
+                }
+            }
         }
     }
 
     static func deletePermanently(_ urls: [URL], window: NSWindow?, completion: @escaping @MainActor () -> Void) {
         confirmPermanentDelete(urls, reason: nil, window: window, completion: completion)
+    }
+
+    /// 확인을 받은 뒤 백그라운드에서 지운다 (FN-20). 복사·이동과 같은 작업 창에 보이고 동시 작업 수도 함께 센다.
+    private static func runPermanentDelete(_ urls: [URL], window: NSWindow?,
+                                           completion: @escaping @MainActor () -> Void) {
+        let job = TransferJob(title: L("영구 삭제"), itemCount: urls.count)
+        let counter = job.counter
+        job.countsItems = true
+        TransferCenter.shared.enqueue(job, near: window)
+
+        Task.detached(priority: .userInitiated) {
+            await TransferCenter.acquireSlot(for: job)
+            var total: Int64 = 0
+            for url in urls where !counter.isCancelled {
+                total += DeleteEngine.count(url, counter: counter)
+            }
+            counter.setTotal(total)
+
+            var errors: [String] = []
+            var removedPaths: [String] = []
+            for (index, url) in urls.enumerated() {
+                if counter.isCancelled { break }
+                counter.beginItem(index: index, name: url.lastPathComponent)
+                do {
+                    if try DeleteEngine.remove(url, counter: counter) { removedPaths.append(url.path) }
+                } catch {
+                    errors.append("\(url.lastPathComponent): \(FileErrorAdvice.describe(error))")
+                }
+            }
+            let failures = errors
+            let removed = removedPaths
+            let deletedCount = counter.completed
+            // 모두 끝난 뒤에 누른 취소는 취소로 보지 않는다
+            let cancelled = counter.isCancelled && removed.count + failures.count < urls.count
+            if !removed.isEmpty { AppLog.write(LF("영구 삭제: %@", "\(removed.joined(separator: ", "))")) }
+            if !failures.isEmpty { AppLog.write(L("영구 삭제 실패: ") + failures.joined(separator: " / ")) }
+            if cancelled { AppLog.write(LF("영구 삭제 취소: 이미 지운 항목 %@개", Formatters.count(Int(deletedCount)))) }
+            await MainActor.run {
+                TransferCenter.shared.finish(job)
+                completion()
+                if !failures.isEmpty {
+                    showErrors(title: L("삭제하지 못한 항목이 있습니다"), failures, window: window)
+                } else if cancelled {
+                    showError(LF("영구 삭제를 취소했습니다. 이미 지운 항목 %@개는 되돌릴 수 없고, 나머지는 그대로 있습니다.",
+                                 Formatters.count(Int(deletedCount))), window: window)
+                }
+            }
+        }
     }
 
     // FN-31: 영구 삭제는 반드시 확인
@@ -456,23 +551,7 @@ enum FileOperations {
         alert.addButton(withTitle: L("취소"))
         alert.buttons.first?.hasDestructiveAction = true
 
-        let run = {
-            var errors: [String] = []
-            var removed: [String] = []
-            for url in urls {
-                do {
-                    try FileManager.default.removeItem(at: url)
-                    removed.append(url.path)
-                } catch {
-                    errors.append("\(url.lastPathComponent): \(FileErrorAdvice.describe(error))")
-                }
-            }
-            if !removed.isEmpty { AppLog.write(LF("영구 삭제: %@", "\(removed.joined(separator: ", "))")) }
-            completion()
-            if !errors.isEmpty {
-                showErrors(title: L("삭제하지 못한 항목이 있습니다"), errors, window: window)
-            }
-        }
+        let run = { runPermanentDelete(urls, window: window, completion: completion) }
 
         if let window {
             alert.beginSheetModal(for: window) { response in

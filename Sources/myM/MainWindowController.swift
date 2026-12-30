@@ -10,6 +10,7 @@ protocol PaneHost: AnyObject {
     func switchActivePane(from pane: FilePaneViewController)
     func refreshAllPanes()
     func showInfo(for pane: FilePaneViewController)
+    func paneViewModeChanged(_ pane: FilePaneViewController)
 }
 
 enum PaneSide: String {
@@ -62,6 +63,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             self?.activePane.navigate(to: url)
             self?.focusActivePane()
         }
+        sidebar.onEject = { [weak self] url in self?.eject(url) }
 
         window.contentViewController = splitController
         window.setContentSize(Self.defaultContentSize)
@@ -89,8 +91,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
         // FN-33: 실행 취소로 파일이 바뀌면 두 페인을 새로 읽는다
         FileUndo.shared.onChange = { [weak self] in self?.refreshAllPanes() }
+        FileUndo.shared.onRename = { [weak self] old, new in
+            guard let self else { return }
+            for pane in [self.leftPane, self.rightPane] { pane.followRename(from: old, to: new) }
+        }
         // UI-42: 툴바 진행 표시
         TransferCenter.shared.onChange = { [weak self] in self?.updateTransferIndicator() }
+        // 3.6: 삭제 방식을 바꾸면 툴바 단추의 이름도 바뀐다
+        NotificationCenter.default.addObserver(self, selector: #selector(deleteMethodChanged(_:)),
+                                               name: AppSettings.deleteMethodChanged, object: nil)
         // FN-55: 인스펙터에서 이름·태그를 바꾸면
         inspector.onRename = { [weak self] url, newName in
             guard let self else { return false }
@@ -130,7 +139,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func focusActivePane() {
-        window?.makeFirstResponder(activePane.tableView)
+        window?.makeFirstResponder(activePane.focusView)
     }
 
     private func updateWindowTitle() {
@@ -166,6 +175,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             )
             window.setFrame(frame, display: true, animate: false)
         }
+        AppSettings.iconSize = AppSettings.defaultIconSize
         splitController.showAllColumns()
         splitController.applyDefaultDividerPositions()
         window.saveFrame(usingName: Self.frameAutosaveName)
@@ -205,9 +215,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             NSSound.beep()
             return
         }
+        eject(volume)
+    }
+
+    /// 볼륨을 꺼낸다 (⌘E, 사이드바의 추출 단추와 오른쪽 클릭 메뉴)
+    private func eject(_ volume: URL) {
         // 그 볼륨을 보고 있는 페인은 먼저 홈 폴더로 옮긴다
         let home = FileManager.default.homeDirectoryForCurrentUser
-        for pane in [leftPane, rightPane] where pane.currentURL.path.hasPrefix(volume.path) {
+        for pane in [leftPane, rightPane] where pane.currentURL.isInside(volume) {
             pane.navigate(to: home)
         }
         let name = FileManager.default.displayName(atPath: volume.path)
@@ -252,6 +267,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         inspector.show(pane.selectedURLs)
         updateWindowTitle()
         syncSearchField()
+        updateViewModeControl()
     }
 
     func pane(_ pane: FilePaneViewController, selectionChanged urls: [URL]) {
@@ -280,12 +296,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func switchActivePane(from pane: FilePaneViewController) {
-        window?.makeFirstResponder(otherPane(of: pane).tableView)
+        window?.makeFirstResponder(otherPane(of: pane).focusView)
     }
 
     func refreshAllPanes() {
-        leftPane.reload(preserveSelection: true)
-        rightPane.reload(preserveSelection: true)
+        leftPane.refreshAfterOperation()
+        rightPane.refreshAfterOperation()
     }
 
     // MARK: - 툴바 (UI-40)
@@ -300,6 +316,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         static let hidden = NSToolbarItem.Identifier("hidden")
         static let progress = NSToolbarItem.Identifier("transferProgress")
         static let search = NSToolbarItem.Identifier("search")
+        static let viewMode = NSToolbarItem.Identifier("viewMode")
     }
 
     /// 검색 칸 (⌘F). 활성 페인의 폴더 아래 전체에서 이름으로 찾는다. Return으로 시작, 비우거나 Esc로 끝.
@@ -320,7 +337,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc private func searchFieldSubmitted(_ sender: NSSearchField) {
         activePane.startSearch(sender.stringValue)
-        if !sender.stringValue.isEmpty { window?.makeFirstResponder(activePane.tableView) }
+        if !sender.stringValue.isEmpty { window?.makeFirstResponder(activePane.focusView) }
     }
 
     /// 검색 칸의 ⓧ 단추나 Esc로 비웠을 때
@@ -338,6 +355,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         if searchItem.searchField.stringValue != text {
             searchItem.searchField.stringValue = text
         }
+    }
+
+    /// UI-28: 활성 페인의 보기 방식 (목록 / 아이콘)
+    private lazy var viewModeControl: NSSegmentedControl = {
+        let images = [NSImage(systemSymbolName: "list.bullet", accessibilityDescription: L("목록으로 보기"))!,
+                      NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: L("아이콘으로 보기"))!]
+        let control = NSSegmentedControl(images: images, trackingMode: .selectOne,
+                                         target: self, action: #selector(viewModeControlChanged(_:)))
+        control.setToolTip(L("목록으로 보기 (⌘1)"), forSegment: 0)
+        control.setToolTip(L("아이콘으로 보기 (⌘2)"), forSegment: 1)
+        return control
+    }()
+
+    @objc private func viewModeControlChanged(_ sender: NSSegmentedControl) {
+        activePane.chooseViewMode(sender.selectedSegment == 1 ? .icon : .list)
+    }
+
+    private func updateViewModeControl() {
+        viewModeControl.selectedSegment = activePane.viewMode == .icon ? 1 : 0
+    }
+
+    func paneViewModeChanged(_ pane: FilePaneViewController) {
+        if pane === activePane { updateViewModeControl() }
     }
 
     /// 숨김 파일 표시 단추: 켜져 있으면 눌린 모양 + 강조색 눈, 꺼져 있으면 빗금 친 눈
@@ -379,11 +419,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }()
 
     private func updateTransferIndicator() {
-        transferIndicator.update(TransferCenter.shared.summary)
+        let summary = TransferCenter.shared.summary
+        transferIndicator.update(summary)
+        if summary.count == 0 { sidebar.refreshFreeSpace() }   // 작업이 끝나면 남은 용량이 달라진다
+    }
+
+    private func updateDeleteItem(_ item: NSToolbarItem) {
+        let permanent = AppSettings.deleteMethod == .permanent
+        let title = permanent ? L("영구 삭제…") : L("휴지통으로 이동")
+        item.label = title
+        item.paletteLabel = title
+        item.toolTip = title
+        item.image = NSImage(systemSymbolName: permanent ? "trash.slash" : "trash", accessibilityDescription: title)
+    }
+
+    @objc private func deleteMethodChanged(_ note: Notification) {
+        for item in window?.toolbar?.items ?? [] where item.itemIdentifier == ToolbarID.trash {
+            updateDeleteItem(item)
+        }
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, ToolbarID.back, ToolbarID.forward, .flexibleSpace,
+        [.toggleSidebar, ToolbarID.back, ToolbarID.forward, ToolbarID.viewMode, .flexibleSpace,
          ToolbarID.newFolder, ToolbarID.copy, ToolbarID.move, ToolbarID.trash, ToolbarID.hidden,
          .flexibleSpace, ToolbarID.progress, ToolbarID.search, .toggleInspector]
     }
@@ -409,6 +466,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         switch itemIdentifier {
         case ToolbarID.search:
             return searchItem
+        case ToolbarID.viewMode:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = L("보기")
+            item.paletteLabel = L("보기 방식")
+            item.view = viewModeControl
+            updateViewModeControl()
+            return item
         case ToolbarID.progress:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = L("작업")
@@ -427,7 +491,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         case ToolbarID.move:
             return make(L("다른 페인으로 이동 (F6)"), "arrow.right.doc.on.clipboard", #selector(FilePaneViewController.moveToOtherPane(_:)))
         case ToolbarID.trash:
-            return make(L("휴지통으로 이동"), "trash", #selector(FilePaneViewController.moveToTrash(_:)))
+            let item = make("", "trash", #selector(FilePaneViewController.moveToTrash(_:)))
+            updateDeleteItem(item)
+            return item
         case ToolbarID.hidden:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             item.label = L("숨김 파일")
